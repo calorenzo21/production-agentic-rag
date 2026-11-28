@@ -2,7 +2,7 @@ from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import func, select
+from sqlalchemy import case, func, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 from src.models.paper import Paper
@@ -96,14 +96,23 @@ class PaperRepository:
         """
         Insert the paper, or update the one with its arxiv_id, in one statement that is safe to run concurrently.
 
-        A Paper without Content, whose PDF failed to parse or was over the limits, updates only the metadata. It never
-        removes or overwrites the Content a Paper already has, nor its processed state.
+        A Paper without Content, whose PDF failed to download or parse or was over the limits, updates only the metadata
+        of a Paper held with Content, so it never removes or overwrites its Content, its processed state or its parser
+        metadata. A Paper held without Content takes the rest too, so that its parser metadata records the failed attempt,
+        as a new Paper's does.
         """
         statement = insert(Paper).values(**paper_create.model_dump())
-        updated = paper_create.model_dump(
-            exclude_unset=True, include=None if paper_create.pdf_processed else set(PaperBase.model_fields)
-        )
-        updated_columns = {column: statement.excluded[column] for column in updated if column != "arxiv_id"}
+        # The update reads `papers` as the Paper held, before the statement.
+        held_with_content = Paper.raw_text.is_not(None)
+        updated_columns = {
+            column: (
+                statement.excluded[column]
+                if paper_create.pdf_processed or column in PaperBase.model_fields
+                else case((held_with_content, Paper.__table__.c[column]), else_=statement.excluded[column])
+            )
+            for column in paper_create.model_dump(exclude_unset=True)
+            if column != "arxiv_id"
+        }
         statement = statement.on_conflict_do_update(
             index_elements=[Paper.arxiv_id],
             # ON CONFLICT skips the model's onupdate, so updated_at is set here.
