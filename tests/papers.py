@@ -1,5 +1,5 @@
 """
-Papers as the Ingestion stores them, and the chunk index their Chunks are indexed into, which the indexing tests and the
+Papers as the Ingestion stores them, and the chunk index their Chunks are indexed into, which the Ingestion, indexing and
 API tests share.
 """
 

@@ -24,6 +24,7 @@ from src.services.arxiv.client import ArxivClient
 from src.services.metadata_fetcher import make_metadata_fetcher
 from src.services.pdf_parser.parser import PDFParserService
 
+from tests.papers import hold, paper
 from tests.unit.services.fake_arxiv import FakeArxiv, atom_entry, atom_feed, entity_expansion, pdf
 from tests.unit.services.virtual_time import VirtualTimePolicy
 
@@ -145,6 +146,9 @@ CONTENT_AND_PROCESSING = {
     "pdf_processed",
     "pdf_processing_date",
 }
+
+# The parser metadata that records an Ingestion's failure to download or parse a Paper's PDF.
+FAILED_ATTEMPT = {"note": "PDF processing not available or failed"}
 
 
 def content(paper: PaperCreate) -> tuple[str | None, list[dict[str, Any]] | None, list[dict[str, Any]] | None]:
@@ -392,6 +396,20 @@ async def test_a_failed_parse_keeps_the_content_a_paper_already_has_and_updates_
     assert paper.model_dump(include=CONTENT_AND_PROCESSING) == held_with_content.model_dump(include=CONTENT_AND_PROCESSING)
 
 
+async def test_a_failed_parse_records_the_attempt_for_a_paper_held_without_content(
+    arxiv: FakeArxiv, docling: FakeDocling, database: BaseDatabase
+) -> None:
+    # With no parser metadata either, like the Papers held before migration 0002 added the column.
+    hold(database, paper("2411.00001", parser_metadata=None))
+    arxiv.lists(atom_entry("2411.00001v1"))
+    docling.fails_on("2411.00001v1")
+
+    await ingest(DAY, arxiv, docling, database)
+
+    [held] = held_papers(database)
+    assert held.parser_metadata == FAILED_ATTEMPT
+
+
 async def test_ingesting_a_day_again_stores_the_content_of_a_paper_whose_pdf_failed_to_parse(
     arxiv: FakeArxiv, docling: FakeDocling, database: BaseDatabase
 ) -> None:
@@ -449,6 +467,20 @@ async def test_a_failed_download_leaves_no_partial_pdf_and_the_next_ingestion_do
     arxiv_reachable_again.lists(atom_entry("2411.00001v1"))
     await ingest(DAY, arxiv_reachable_again, docling, database)
     assert arxiv_reachable_again.downloads == ["2411.00001v1"]
+
+
+async def test_a_failed_download_records_the_attempt_for_a_paper_held_without_content(
+    arxiv: FakeArxiv, docling: FakeDocling, database: BaseDatabase
+) -> None:
+    # With no parser metadata either, like the Papers held before migration 0002 added the column.
+    hold(database, paper("2411.00001", parser_metadata=None))
+    arxiv.lists(atom_entry("2411.00001v1"))
+    arxiv.drops_the_connection_during("2411.00001v1")
+
+    await ingest(DAY, arxiv, docling, database)
+
+    [held] = held_papers(database)
+    assert held.parser_metadata == FAILED_ATTEMPT
 
 
 async def test_a_pdf_over_the_size_limit_stops_downloading_leaves_no_file_and_stores_its_paper_without_content(
