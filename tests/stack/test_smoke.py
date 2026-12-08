@@ -103,9 +103,13 @@ def test_a_real_search_answers_by_words_and_meaning_with_papers_rag_db_holds() -
     assert {hit["arxiv_id"] for hit in found["hits"]} <= held
 
 
+def ollama_model() -> str | None:
+    """The API's OLLAMA_MODEL. A setting missing or empty in .env takes compose.yml's default, which .env.example gives."""
+    return ENV.get("OLLAMA_MODEL") or dotenv_values(REPOSITORY / ".env.example")["OLLAMA_MODEL"]
+
+
 def test_a_real_question_gets_an_answer_from_native_ollama_with_ollama_model_and_papers_rag_db_holds_as_sources() -> None:
-    # A setting missing or empty in .env takes compose.yml's default, which is the value .env.example gives it.
-    model = ENV.get("OLLAMA_MODEL") or dotenv_values(REPOSITORY / ".env.example")["OLLAMA_MODEL"]
+    model = ollama_model()
 
     # As long as the API waits for Ollama, OLLAMA_TIMEOUT by default, as Ollama may load the model first.
     response = httpx.post("http://localhost:8000/api/v1/ask", json={"query": "What can language models do?"}, timeout=300)
@@ -121,6 +125,18 @@ def test_a_real_question_gets_an_answer_from_native_ollama_with_ollama_model_and
     # The native Ollama keeps the model that wrote the Answer loaded for a while, 5 minutes by default.
     loaded = httpx.get("http://localhost:11434/api/ps", timeout=10).json()["models"]
     assert model in {loaded_model["name"] for loaded_model in loaded}
+
+
+def test_the_api_names_ollama_model_as_the_default_among_the_models_native_ollama_has_that_can_write_an_answer() -> None:
+    model = ollama_model()
+
+    response = httpx.get("http://localhost:8000/api/v1/models", timeout=10)
+
+    assert response.status_code == 200, response.text
+    models = response.json()
+    assert models["default"] == model
+    # Ollama has it, as the maintainer pulled it, and it can write an Answer.
+    assert model in models["models"], models
 
 
 def test_the_api_lists_the_papers_rag_db_holds() -> None:

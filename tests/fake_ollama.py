@@ -88,14 +88,18 @@ class FakeOllama:
     """
     Ollama's API over HTTP, as the native Ollama serves it. It tells its version through /api/version, which the health
     check asks for, and through /api/chat, a model writes the Answer the test chose, as the structured output the request
-    asks for, or else as text, whole, or streamed in its pieces, one JSON line each, then a line that says it is done. It
-    holds every model but those the test says it lacks, fails every request once the test says so, breaks off or stalls
-    every stream once the test says so, and keeps the body of each chat request it received.
+    asks for, or else as text, whole, or streamed in its pieces, one JSON line each, then a line that says it is done. Any
+    model writes it but those the test says Ollama lacks, so that a test of a question need not say which models Ollama
+    has. Through /api/tags, it lists only the models the test says it has, and through /api/show, it tells each one's
+    capabilities, which the test chose. It fails every request once the test says so, though /api/version only when it is
+    down, breaks off or stalls every stream once the test says so, and keeps the body of each chat request it received.
     """
 
     def __init__(self) -> None:
         self.pieces: tuple[str, ...] = AN_ANSWER_IN_PIECES
         self.lacking: set[str] = set()
+        # The models Ollama lists, in the order it lists them, each with its capabilities.
+        self.listed: dict[str, tuple[str, ...]] = {}
         self.failure: Failure | None = None
         self.break_off: BreakOff | None = None
         self.pieces_before_break_off = 1
@@ -116,6 +120,13 @@ class FakeOllama:
     def lacks(self, model: str) -> None:
         """Have Ollama not hold the model, as when it was never pulled."""
         self.lacking.add(model)
+
+    def has(self, model: str, *capabilities: str) -> None:
+        """
+        Have Ollama list the model, in the order the test says it has them, with its capabilities, such as completion,
+        which a model that writes text has, or embedding, which an embedding model such as bge-m3 has alone.
+        """
+        self.listed[model] = capabilities
 
     def keeps_failing(self, failure: Failure) -> None:
         """Fail every request from now on."""
@@ -141,26 +152,46 @@ class FakeOllama:
     def _respond(self, request: httpx.Request) -> httpx.Response:
         if self.failure is Failure.DOWN:
             raise httpx.ConnectError("All connection attempts failed", request=request)
-        if (request.method, request.url.path) == ("GET", "/api/version"):
+        route = (request.method, request.url.path)
+        if route == ("GET", "/api/version"):
             return httpx.Response(200, json={"version": "0.40.18"})
-        if (request.method, request.url.path) != ("POST", "/api/chat"):
+        if route not in {("GET", "/api/tags"), ("POST", "/api/show"), ("POST", "/api/chat")}:
             return httpx.Response(404, text="404 page not found")
-        body: dict[str, Any] = json.loads(request.content)
-        self.chat_requests.append(body)
+        body: dict[str, Any] = json.loads(request.content) if request.method == "POST" else {}
+        if route == ("POST", "/api/chat"):
+            self.chat_requests.append(body)
         if self.failure is Failure.TIMEOUT:
             raise httpx.ReadTimeout("Ollama did not answer in time", request=request)
         if self.failure is Failure.SERVER_ERROR:
             return httpx.Response(500, json={"error": "llama runner process has terminated"})
+        if route == ("GET", "/api/tags"):
+            return httpx.Response(200, json={"models": [{"name": model, "model": model} for model in self.listed]})
+        if route == ("POST", "/api/show"):
+            return self._show(body["model"])
+        return self._chat(body, request)
+
+    def _show(self, model: str) -> httpx.Response:
+        """What Ollama answers /api/show with: a model's capabilities, among details the fake leaves out."""
+        if model not in self.listed:
+            return _not_found(model)
+        return httpx.Response(200, json={"capabilities": list(self.listed[model])})
+
+    def _chat(self, body: dict[str, Any], request: httpx.Request) -> httpx.Response:
+        """What Ollama answers /api/chat with: the message the model wrote, whole, or streamed in its pieces."""
         model = body["model"]
         if model in self.lacking:
-            # As the native Ollama answers it, 0.40.18 on the maintainer's Mac.
-            return httpx.Response(404, json={"error": f"model '{model}' not found"})
+            return _not_found(model)
         # Ollama streams unless the request says not to.
         if body.get("stream", True):
             return httpx.Response(200, headers={"Content-Type": "application/x-ndjson"}, stream=_Stream(self, model, request))
         # Asked for a structured output, a model writes JSON that its schema allows.
         content = json.dumps({"answer": self.answer}) if "format" in body else self.answer
         return httpx.Response(200, json={**_reply(model, content), "done": True, "done_reason": "stop"})
+
+
+def _not_found(model: str) -> httpx.Response:
+    """What Ollama answers a request for a model it does not have with, as the native Ollama, 0.40.18 on the maintainer's Mac."""
+    return httpx.Response(404, json={"error": f"model '{model}' not found"})
 
 
 def _reply(model: str, content: str) -> dict[str, Any]:

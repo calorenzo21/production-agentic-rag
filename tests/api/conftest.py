@@ -1,6 +1,6 @@
 """API test configuration and fixtures."""
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 from functools import partial
 
 import pytest
@@ -47,6 +47,19 @@ def api_reaching_the_fake_ollama(ollama: FakeOllama, monkeypatch: pytest.MonkeyP
     through. In every API test, it passes the fake Ollama's, so that no API test needs Ollama, a model or the network.
     """
     monkeypatch.setattr(main, "make_ollama_client", partial(make_ollama_client, transport=ollama.transport))
+
+
+@pytest.fixture
+def ollama_model_named_otherwise(monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
+    """
+    OLLAMA_MODEL names another model than the one the course's request fixes, llama3.2:1b. The API reads the settings
+    once per process, so they are read again at its next startup, and again after the test.
+    """
+    model = "qwen2.5:7b"
+    monkeypatch.setenv("OLLAMA_MODEL", model)
+    get_settings.cache_clear()
+    yield model
+    get_settings.cache_clear()
 
 
 @pytest.fixture
