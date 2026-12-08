@@ -1,4 +1,6 @@
+import json
 import logging
+from collections.abc import AsyncGenerator
 from typing import Any
 
 import httpx
@@ -158,6 +160,65 @@ class OllamaClient:
         except Exception as e:
             raise OllamaException(f"Error chatting with Ollama: {e}") from e
 
+    async def chat_stream(
+        self, model: str, messages: list[dict[str, str]], **kwargs: Any
+    ) -> AsyncGenerator[dict[str, Any], None]:
+        """
+        Have a model write the next message of a chat, streamed through Ollama's /api/chat, where the course's streams
+        through /api/generate (README.md).
+
+        Args:
+            model: Model name to use
+            messages: The chat's messages, each a role and its content
+            **kwargs: Additional generation parameters
+
+        Yields:
+            JSON chunks from streaming response, each with part of the message the model writes, the last of them done
+
+        Raises:
+            OllamaModelNotFound: Ollama does not have the model
+            OllamaException: Ollama does not answer, or fails
+        """
+        try:
+            data = {"model": model, "messages": messages, "stream": True, **kwargs}
+
+            logger.info(f"Starting streaming chat: model={model}")
+
+            async with self.client.stream("POST", f"{self.base_url}/api/chat", json=data) as response:
+                if response.status_code == 404:
+                    raise OllamaModelNotFound(model)
+                if response.status_code != 200:
+                    raise OllamaException(f"Streaming chat failed: {response.status_code}")
+
+                done = False
+                async for line in response.aiter_lines():
+                    if line.strip():
+                        try:
+                            chunk: dict[str, Any] = json.loads(line)
+                        except json.JSONDecodeError:
+                            logger.warning(f"Failed to parse streaming chunk: {line}")
+                            continue
+                        # How Ollama reports a failure once the stream has begun, such as its model runner's, which the
+                        # course's client yields as any other chunk (README.md).
+                        if "error" in chunk:
+                            raise OllamaException(f"Streaming chat failed: {chunk['error']}")
+                        done = chunk.get("done") is True
+                        yield chunk
+
+                # Unlike the course's, a stream that ends before Ollama says it is done fails, as it holds only part of
+                # the message (README.md).
+                if not done:
+                    raise OllamaException("Streaming chat ended before the message was done")
+
+        except httpx.ConnectError as e:
+            raise OllamaConnectionError(f"Cannot connect to Ollama service: {e}") from e
+        except httpx.TimeoutException as e:
+            raise OllamaTimeoutError(f"Ollama service timeout: {e}") from e
+        except OllamaException:
+            raise
+        except Exception as e:
+            raise OllamaException(f"Error in streaming chat: {e}") from e
+
     async def generate_rag_answer(self, query: str, chunks: list[dict[str, Any]], model: str = "llama3.2") -> dict[str, Any]:
         """
         Generate a RAG answer using retrieved chunks, with Ollama's structured output feature.
@@ -201,6 +262,39 @@ class OllamaClient:
         except Exception as e:
             logger.error(f"Error generating RAG answer: {e}")
             raise OllamaException(f"Failed to generate RAG answer: {e}") from e
+
+    async def generate_rag_answer_stream(
+        self, query: str, chunks: list[dict[str, Any]], model: str = "llama3.2"
+    ) -> AsyncGenerator[str, None]:
+        """
+        Generate a streaming RAG answer using retrieved chunks.
+
+        Args:
+            query: User's question
+            chunks: Retrieved document chunks with metadata
+            model: Model to use for generation
+
+        Yields:
+            The answer's pieces of text, as the model writes them, where the course's yields Ollama's JSON chunks, so that
+            its caller need not read Ollama's format (README.md)
+
+        Raises:
+            OllamaModelNotFound: Ollama does not have the model
+            OllamaException: Ollama does not answer, or fails, before the answer is done
+        """
+        # Free text, unlike /ask's structured output, as in the course, with the same options as /ask. Its failures come as
+        # they are, where the course's wraps them in another, so that a model Ollama does not have is told apart
+        # (README.md).
+        messages = self.prompt_builder.create_rag_messages(query, chunks)
+
+        async for chunk in self.chat_stream(
+            model=model,
+            messages=messages,
+            options={"temperature": 0.7, "top_p": 0.9, "num_ctx": self.num_ctx},
+        ):
+            text: str = chunk.get("message", {}).get("content", "")
+            if text:
+                yield text
 
     async def close(self) -> None:
         """Close the HTTP client."""

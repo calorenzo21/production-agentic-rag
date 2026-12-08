@@ -1,13 +1,17 @@
 """Ollama's API over HTTP, faked for the Ollama client, which the API tests reach through the API."""
 
+import asyncio
 import json
+from collections.abc import AsyncIterator
 from enum import Enum
 from typing import Any
 
 import httpx
 
-# The Answer each model writes unless the test chose another.
-AN_ANSWER = "An Answer written from the Chunks [arXiv:2411.00001]."
+# The Answer each model writes unless the test chose another, in the pieces of text a streamed Answer comes in.
+AN_ANSWER_IN_PIECES = ("An Answer", " written from", " the Chunks", " [arXiv:2411.00001].")
+# When the native Ollama's model runner fails mid-Answer, Ollama writes this, with its detail, as the stream's last line.
+RUNNER_FAILED = "an error was encountered while running the model: unexpected EOF"
 
 
 class Failure(Enum):
@@ -20,6 +24,15 @@ class Failure(Enum):
     SERVER_ERROR = "server error"
 
 
+class BreakOff(Enum):
+    """A way Ollama breaks off a streamed Answer."""
+
+    # Ollama stops, as when it is quit, so the connection closes before the stream ends.
+    DISCONNECTS = "disconnects"
+    # The model runner fails, so Ollama writes its error as the stream's last line, as the native Ollama does.
+    REPORTS_AN_ERROR = "reports an error"
+
+
 class _Transport(httpx.MockTransport):
     """The network between an Ollama client and the fake Ollama. It tells when the client closes it."""
 
@@ -29,24 +42,76 @@ class _Transport(httpx.MockTransport):
         self.closed = True
 
 
+class _Stream(httpx.AsyncByteStream):
+    """
+    The body of a streamed chat response, as Ollama writes it: a JSON line per piece of text of the Answer the fake's
+    model writes, then one that says it is done. It tells the fake when a client closes it before Ollama is through with it.
+    """
+
+    def __init__(self, fake: "FakeOllama", model: str, request: httpx.Request) -> None:
+        self._fake = fake
+        self._model = model
+        self._request = request
+        # Whether Ollama is through with the Answer, having written it whole, or broken it off.
+        self._through = False
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        fake = self._fake
+        for written, piece in enumerate(fake.pieces):
+            if fake.break_off is not None and written == fake.pieces_before_break_off:
+                self._through = True
+                if fake.break_off is BreakOff.DISCONNECTS:
+                    raise httpx.RemoteProtocolError(
+                        "peer closed connection without sending complete message body (incomplete chunked read)",
+                        request=self._request,
+                    )
+                yield _line({"error": RUNNER_FAILED})
+                return
+            if fake.stalling and written == 1:
+                await asyncio.Event().wait()
+            yield self._piece(piece)
+        self._through = True
+        yield _line({**_reply(self._model, ""), "done": True, "done_reason": "stop"})
+
+    async def aclose(self) -> None:
+        # Closing a response before Ollama is through with it closes its connection, which the native Ollama takes as
+        # cancelling the generation.
+        if not self._through:
+            self._fake.generations_cancelled += 1
+
+    def _piece(self, piece: str) -> bytes:
+        """The line that holds a piece of text of the Answer."""
+        return _line({**_reply(self._model, piece), "done": False})
+
+
 class FakeOllama:
     """
     Ollama's API over HTTP, as the native Ollama serves it. It tells its version through /api/version, which the health
     check asks for, and through /api/chat, a model writes the Answer the test chose, as the structured output the request
-    asks for, or else as text. It holds every model but those the test says it
-    lacks, fails every request once the test says so, and keeps the body of each chat request it received.
+    asks for, or else as text, whole, or streamed in its pieces, one JSON line each, then a line that says it is done. It
+    holds every model but those the test says it lacks, fails every request once the test says so, breaks off or stalls
+    every stream once the test says so, and keeps the body of each chat request it received.
     """
 
     def __init__(self) -> None:
-        self.answer = AN_ANSWER
+        self.pieces: tuple[str, ...] = AN_ANSWER_IN_PIECES
         self.lacking: set[str] = set()
         self.failure: Failure | None = None
+        self.break_off: BreakOff | None = None
+        self.pieces_before_break_off = 1
+        self.stalling = False
         self.chat_requests: list[dict[str, Any]] = []
+        self.generations_cancelled = 0
         self.transport = _Transport(self._respond)
 
-    def writes(self, answer: str) -> None:
-        """Have every model write this Answer."""
-        self.answer = answer
+    @property
+    def answer(self) -> str:
+        """The Answer every model writes."""
+        return "".join(self.pieces)
+
+    def writes(self, *pieces: str) -> None:
+        """Have every model write the Answer these pieces of text make, in which a streamed Answer comes."""
+        self.pieces = pieces
 
     def lacks(self, model: str) -> None:
         """Have Ollama not hold the model, as when it was never pulled."""
@@ -55,6 +120,18 @@ class FakeOllama:
     def keeps_failing(self, failure: Failure) -> None:
         """Fail every request from now on."""
         self.failure = failure
+
+    def breaks_off(self, how: BreakOff, *, after: int = 1) -> None:
+        """Break off every stream from now on, once it has written so many pieces of text, its first by default."""
+        self.break_off = how
+        self.pieces_before_break_off = after
+
+    def stalls(self) -> None:
+        """
+        Stall every stream from now on after its first piece of text, as a model that takes long to write the next, until
+        the client closes it.
+        """
+        self.stalling = True
 
     @property
     def closed(self) -> bool:
@@ -78,15 +155,23 @@ class FakeOllama:
         if model in self.lacking:
             # As the native Ollama answers it, 0.40.18 on the maintainer's Mac.
             return httpx.Response(404, json={"error": f"model '{model}' not found"})
+        # Ollama streams unless the request says not to.
+        if body.get("stream", True):
+            return httpx.Response(200, headers={"Content-Type": "application/x-ndjson"}, stream=_Stream(self, model, request))
         # Asked for a structured output, a model writes JSON that its schema allows.
         content = json.dumps({"answer": self.answer}) if "format" in body else self.answer
-        return httpx.Response(
-            200,
-            json={
-                "model": model,
-                "created_at": "2026-12-08T12:00:00.000000Z",
-                "message": {"role": "assistant", "content": content},
-                "done": True,
-                "done_reason": "stop",
-            },
-        )
+        return httpx.Response(200, json={**_reply(model, content), "done": True, "done_reason": "stop"})
+
+
+def _reply(model: str, content: str) -> dict[str, Any]:
+    """What Ollama answers a chat request with: the model and the message it wrote, or part of it."""
+    return {
+        "model": model,
+        "created_at": "2026-12-08T12:00:00.000000Z",
+        "message": {"role": "assistant", "content": content},
+    }
+
+
+def _line(message: dict[str, Any]) -> bytes:
+    """A JSON line of a streamed response."""
+    return json.dumps(message).encode() + b"\n"

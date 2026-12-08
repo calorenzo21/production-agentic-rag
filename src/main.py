@@ -8,7 +8,7 @@ from fastapi import FastAPI
 from src.config import get_settings
 from src.db.factory import make_database
 from src.routers import hybrid_search, papers, ping
-from src.routers.ask import ask_router
+from src.routers.ask import ask_router, stream_router
 from src.services.embeddings.factory import make_embeddings_service
 from src.services.ollama.factory import make_ollama_client
 from src.services.opensearch.factory import make_opensearch_client
@@ -85,6 +85,7 @@ app.include_router(ping.router, prefix="/api/v1")
 app.include_router(papers.router, prefix="/api/v1")
 app.include_router(hybrid_search.router, prefix="/api/v1")  # Hybrid search supporting all modes
 app.include_router(ask_router, prefix="/api/v1")  # RAG question answering with LLM
+app.include_router(stream_router, prefix="/api/v1")  # Streaming RAG responses
 
 
 if __name__ == "__main__":

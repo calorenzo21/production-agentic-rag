@@ -1,5 +1,6 @@
 """API test configuration and fixtures."""
 
+from collections.abc import AsyncIterator
 from functools import partial
 
 import pytest
@@ -11,6 +12,7 @@ from src.config import get_settings
 from src.db.interfaces.base import BaseDatabase
 from src.services.embeddings.factory import make_embeddings_service
 from src.services.ollama.factory import make_ollama_client
+from starlette.types import ASGIApp
 
 from tests.api.hanging_opensearch import HangingOpenSearch
 from tests.fake_jina import FakeJina
@@ -57,13 +59,17 @@ def hanging_opensearch(opensearch_down: None) -> HangingOpenSearch:
 
 
 @pytest.fixture
-async def client(database: BaseDatabase, opensearch: OpenSearch):
+async def api(database: BaseDatabase, opensearch: OpenSearch) -> AsyncIterator[ASGIApp]:
     """
-    HTTP client for API testing. The API connects at startup, and creates the Index, so it starts once the disposable
-    PostgreSQL and OpenSearch are set up. It reaches the fake Jina.
+    The API, started. It connects at startup, and creates the Index, so it starts once the disposable PostgreSQL and
+    OpenSearch are set up. It reaches the fake Jina and the fake Ollama.
     """
-    async with (
-        LifespanManager(main.app) as manager,
-        AsyncClient(transport=ASGITransport(app=manager.app), base_url="http://test") as client,
-    ):
+    async with LifespanManager(main.app) as manager:
+        yield manager.app
+
+
+@pytest.fixture
+async def client(api: ASGIApp) -> AsyncIterator[AsyncClient]:
+    """HTTP client for API testing. It returns each response once the API has sent its whole body."""
+    async with AsyncClient(transport=ASGITransport(app=api), base_url="http://test") as client:
         yield client

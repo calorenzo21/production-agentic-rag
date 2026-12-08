@@ -1,8 +1,11 @@
 import asyncio
+import json
 import logging
+from collections.abc import AsyncGenerator
 from typing import Any
 
 from fastapi import APIRouter, HTTPException
+from fastapi.responses import StreamingResponse
 from src.dependencies import EmbeddingsDep, OllamaDep, OpenSearchDep
 from src.exceptions import OllamaException, OllamaModelNotFound, OpenSearchException
 from src.schemas.api.ask import AskRequest, AskResponse, Source
@@ -11,7 +14,9 @@ from src.services.opensearch.client import OpenSearchClient
 
 logger = logging.getLogger(__name__)
 
+# Two separate routers - one for regular ask, one for streaming
 ask_router = APIRouter(tags=["ask"])
+stream_router = APIRouter(tags=["stream"])
 
 
 async def _prepare_chunks_and_sources(
@@ -136,3 +141,89 @@ async def ask_question(
         # With its traceback, as the caller no longer gets the exception's text.
         logger.exception("Error in ask endpoint")
         raise HTTPException(status_code=500, detail="Failed to process question") from e
+
+
+@stream_router.post("/stream")
+async def ask_question_stream(
+    request: AskRequest,
+    opensearch_client: OpenSearchDep,
+    embeddings_service: EmbeddingsDep,
+    ollama_client: OllamaDep,
+) -> StreamingResponse:
+    """Streaming RAG endpoint - returns answer as it's generated."""
+    # Unlike the course's, the Search and the wait for Ollama's first piece of text happen before the stream opens, so
+    # that a failure of either answers with an HTTP status, where the course's answers 200 and tells of it in an event.
+    # And it checks neither OpenSearch's health nor Ollama's inside the stream (README.md).
+    try:
+        # Get chunks and sources using shared function
+        chunks, sources, search_mode = await _prepare_chunks_and_sources(request, opensearch_client, embeddings_service)
+
+        if not chunks:
+            logger.warning(f"No chunks found for query: {request.query}")
+            return _event_stream(_one_event({"answer": "No relevant information found.", "sources": [], "done": True}))
+
+        logger.info(f"Retrieved {len(chunks)} chunks, streaming answer with {request.model}")
+
+        # The Answer's pieces of text, as the model writes them
+        pieces = ollama_client.generate_rag_answer_stream(query=request.query, chunks=chunks, model=request.model)
+        first_piece = await anext(pieces, None)
+
+    except OpenSearchException as e:
+        logger.error(f"Search error in stream endpoint: {e}")
+        raise HTTPException(status_code=503, detail="Search service is currently unavailable") from e
+    except OllamaModelNotFound as e:
+        logger.warning(f"Ollama does not have the model asked for: {e}")
+        raise HTTPException(status_code=422, detail=f"Ollama does not have the model {e.model!r}") from e
+    except OllamaException as e:
+        logger.error(f"Generation error in stream endpoint: {e}")
+        raise HTTPException(status_code=503, detail="LLM service is currently unavailable") from e
+    except Exception as e:
+        # With its traceback, as the caller no longer gets the exception's text.
+        logger.exception("Error in stream endpoint")
+        raise HTTPException(status_code=500, detail="Failed to process question") from e
+
+    async def generate_stream() -> AsyncGenerator[str, None]:
+        try:
+            # Send metadata first
+            yield _event(
+                {"sources": [source.model_dump() for source in sources], "chunks_used": len(chunks), "search_mode": search_mode}
+            )
+
+            # Stream the answer, from its first piece of text, which came before the stream opened
+            full_response = ""
+            if first_piece is not None:
+                full_response += first_piece
+                yield _event({"chunk": first_piece})
+            async for piece in pieces:
+                full_response += piece
+                yield _event({"chunk": piece})
+
+            yield _event({"answer": full_response, "done": True})
+
+        # Unlike the course's, the event holds a fixed text rather than the exception's, which the log keeps (README.md).
+        except Exception:
+            logger.exception("Streaming error")
+            yield _event({"error": "Failed to complete the answer"})
+        finally:
+            # However the stream ends, Ollama's is closed, which cancels the generation unless it is done.
+            await pieces.aclose()
+
+    return _event_stream(generate_stream())
+
+
+def _event(data: dict[str, Any]) -> str:
+    """A server-sent event that holds the data as JSON."""
+    return f"data: {json.dumps(data)}\n\n"
+
+
+async def _one_event(data: dict[str, Any]) -> AsyncGenerator[str, None]:
+    """A stream of one server-sent event, which holds the data as JSON."""
+    yield _event(data)
+
+
+def _event_stream(events: AsyncGenerator[str, None]) -> StreamingResponse:
+    """The response that streams the events."""
+    # Declared as a stream of server-sent events, where the course's declares text/plain (README.md).
+    return StreamingResponse(
+        events, media_type="text/event-stream", headers={"Cache-Control": "no-cache", "Connection": "keep-alive"}
+    )
