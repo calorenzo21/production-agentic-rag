@@ -1,7 +1,7 @@
 """
-The health check, through the API, against a real PostgreSQL and OpenSearch, both disposable, with Jina AI faked at its
-HTTP edge. The Papers it counts are stored as the Ingestion stores them, then indexed with the indexing module, as the
-DAG indexes them, or else, when there are too many to index, their Chunks are written straight into the Index.
+The health check, through the API, against a real PostgreSQL and OpenSearch, both disposable, with Jina AI and Ollama faked
+at their HTTP edges. The Papers it counts are stored as the Ingestion stores them, then indexed with the indexing module,
+as the DAG indexes them, or else, when there are too many to index, their Chunks are written straight into the Index.
 """
 
 import asyncio
@@ -11,10 +11,12 @@ from opensearchpy import OpenSearch, helpers
 from src.db.interfaces.base import BaseDatabase
 
 from tests.api.hanging_opensearch import HangingOpenSearch
+from tests.fake_ollama import Failure, FakeOllama
 from tests.papers import chunk_index, content, hold_and_index, paper, words
 
 HEALTH = "/api/v1/health"
-PING = "/api/v1/ping"
+# A request that reaches neither OpenSearch nor Ollama.
+PAPERS = "/api/v1/papers/"
 
 
 async def test_the_health_check_reports_the_papers_and_the_chunks_the_index_holds(
@@ -75,8 +77,23 @@ async def test_the_api_answers_another_request_while_the_health_check_waits_for_
         # Well before opensearch-py's timeout, 10 seconds, which a health check that stalls the API would wait out first.
         async with asyncio.timeout(5):
             await asked.wait()
-            ping = await client.get(PING)
+            papers = await client.get(PAPERS)
 
-        assert (ping.status_code, health.done()) == (200, False)
+        assert (papers.status_code, health.done()) == (200, False)
     # OpenSearch then drops the health check's connection, so that the health check answers, and ends with the test.
     await health
+
+
+async def test_the_health_check_reaches_ollama_through_the_apis_ollama_client(client: AsyncClient, ollama: FakeOllama) -> None:
+    running = await client.get(HEALTH)
+    ollama.keeps_failing(Failure.DOWN)
+    down = await client.get(HEALTH)
+
+    # The fake Ollama answered, then failed, so the health check reached it through the client the API built at startup.
+    assert [response.json()["services"]["ollama"]["status"] for response in (running, down)] == ["healthy", "unhealthy"]
+
+
+async def test_the_ping_endpoint_answers_404(client: AsyncClient) -> None:
+    response = await client.get("/api/v1/ping")
+
+    assert response.status_code == 404

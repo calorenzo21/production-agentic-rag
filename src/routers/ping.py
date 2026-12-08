@@ -5,21 +5,16 @@ from typing import Any
 from fastapi import APIRouter
 from sqlalchemy import text
 
-from ..dependencies import DatabaseDep, OpenSearchDep, SettingsDep
+from ..dependencies import DatabaseDep, OllamaDep, OpenSearchDep, SettingsDep
 from ..schemas.api.health import HealthResponse, ServiceStatus
-from ..services.ollama import OllamaClient
 
 router = APIRouter()
 
 
-@router.get("/ping", tags=["Health"])
-async def ping() -> dict[str, str]:
-    """Simple ping endpoint for basic connectivity tests."""
-    return {"status": "ok", "message": "pong"}
-
-
 @router.get("/health", response_model=HealthResponse, tags=["Health"])
-async def health_check(settings: SettingsDep, database: DatabaseDep, opensearch_client: OpenSearchDep) -> HealthResponse:
+async def health_check(
+    settings: SettingsDep, database: DatabaseDep, opensearch_client: OpenSearchDep, ollama_client: OllamaDep
+) -> HealthResponse:
     """Comprehensive health check endpoint for monitoring and load balancer probes.
 
     :returns: Service health status with version and connectivity checks
@@ -72,9 +67,10 @@ async def health_check(settings: SettingsDep, database: DatabaseDep, opensearch_
     await asyncio.to_thread(_check_service, "database", _check_database)
     await asyncio.to_thread(_check_service, "opensearch", _check_opensearch)
 
-    # Handle Ollama async check separately
+    # Handle Ollama async check separately. Unlike the course's, with the API's Ollama client, rather than one built for each
+    # health check, which would hold its connections open until collected, as the client no longer closes them after
+    # each request (README.md).
     try:
-        ollama_client = OllamaClient(settings)
         ollama_health = await ollama_client.health_check()
         services["ollama"] = ServiceStatus(status=ollama_health["status"], message=ollama_health["message"])
         if ollama_health["status"] != "healthy":

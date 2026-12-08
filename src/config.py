@@ -114,6 +114,9 @@ class Settings(DefaultSettings):
     ollama_host: str = "http://localhost:11434"
     ollama_model: str = "llama3.2:1b"
     ollama_timeout: int = 300  # 5 minutes for LLM operations
+    # The context, in tokens, that Ollama generates an Answer in. Unlike the course, which lets Ollama choose it from the
+    # memory available, fixed, so that a prompt of 10 Chunks never silently loses its system prompt (README.md).
+    ollama_num_ctx: int = 16384
 
     # Jina AI embeddings configuration. make setup cannot generate the key: the maintainer pastes it into .env.
     jina_api_key: str = ""

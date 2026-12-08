@@ -8,7 +8,9 @@ from fastapi import FastAPI
 from src.config import get_settings
 from src.db.factory import make_database
 from src.routers import hybrid_search, papers, ping
+from src.routers.ask import ask_router, stream_router
 from src.services.embeddings.factory import make_embeddings_service
+from src.services.ollama.factory import make_ollama_client
 from src.services.opensearch.factory import make_opensearch_client
 
 # Setup logging
@@ -55,15 +57,18 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         logger.warning("OpenSearch connection failed - search features will be limited")
 
     # Unlike the course, the API builds neither the arXiv client nor the PDF parser: no endpoint downloads or parses
-    # PDFs, and the API image has no Docling. Of the course's other services, it builds only the Jina client.
+    # PDFs, and the API image has no Docling. Of the course's other services, it builds the Jina and Ollama clients.
     embeddings_service = make_embeddings_service()
     app.state.embeddings_service = embeddings_service
+    ollama_client = make_ollama_client()
+    app.state.ollama_client = ollama_client
 
     logger.info("API ready")
     yield
 
-    # Cleanup. The course never closes the Jina client (README.md).
+    # Cleanup. The course never closes the Jina client (README.md). Its Ollama client holds no connection to close.
     await embeddings_service.close()
+    await ollama_client.close()
     database.teardown()
     logger.info("API shutdown complete")
 
@@ -79,6 +84,8 @@ app = FastAPI(
 app.include_router(ping.router, prefix="/api/v1")
 app.include_router(papers.router, prefix="/api/v1")
 app.include_router(hybrid_search.router, prefix="/api/v1")  # Hybrid search supporting all modes
+app.include_router(ask_router, prefix="/api/v1")  # RAG question answering with LLM
+app.include_router(stream_router, prefix="/api/v1")  # Streaming RAG responses
 
 
 if __name__ == "__main__":

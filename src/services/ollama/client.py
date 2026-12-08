@@ -1,9 +1,12 @@
+import json
 import logging
+from collections.abc import AsyncGenerator
 from typing import Any
 
 import httpx
 from src.config import Settings
-from src.exceptions import OllamaConnectionError, OllamaException, OllamaTimeoutError
+from src.exceptions import OllamaConnectionError, OllamaException, OllamaModelNotFound, OllamaTimeoutError
+from src.services.ollama.prompts import RAGPromptBuilder, ResponseParser
 
 logger = logging.getLogger(__name__)
 
@@ -11,10 +14,20 @@ logger = logging.getLogger(__name__)
 class OllamaClient:
     """Client for interacting with Ollama local LLM service."""
 
-    def __init__(self, settings: Settings):
-        """Initialize Ollama client with settings."""
+    def __init__(self, settings: Settings, transport: httpx.AsyncBaseTransport | None = None):
+        """Initialize Ollama client with settings.
+
+        :param settings: The application's settings
+        :param transport: None reaches Ollama over the network. Tests pass a transport that fakes Ollama.
+        """
         self.base_url = settings.ollama_host
         self.timeout = httpx.Timeout(settings.ollama_timeout)
+        # Unlike the course's, which opens a client for each request, one client, whose transport the tests choose, and
+        # which its owner closes (README.md).
+        self.client = httpx.AsyncClient(timeout=self.timeout, transport=transport)
+        self.num_ctx = settings.ollama_num_ctx
+        self.prompt_builder = RAGPromptBuilder()
+        self.response_parser = ResponseParser()
 
     async def health_check(self) -> dict[str, Any]:
         """
@@ -24,19 +37,18 @@ class OllamaClient:
             Dictionary with health status information
         """
         try:
-            async with httpx.AsyncClient(timeout=self.timeout) as client:
-                # Check version endpoint for health
-                response = await client.get(f"{self.base_url}/api/version")
+            # Check version endpoint for health
+            response = await self.client.get(f"{self.base_url}/api/version")
 
-                if response.status_code == 200:
-                    version_data = response.json()
-                    return {
-                        "status": "healthy",
-                        "message": "Ollama service is running",
-                        "version": version_data.get("version", "unknown"),
-                    }
-                else:
-                    raise OllamaException(f"Ollama returned status {response.status_code}")
+            if response.status_code == 200:
+                version_data = response.json()
+                return {
+                    "status": "healthy",
+                    "message": "Ollama service is running",
+                    "version": version_data.get("version", "unknown"),
+                }
+            else:
+                raise OllamaException(f"Ollama returned status {response.status_code}")
 
         except httpx.ConnectError as e:
             raise OllamaConnectionError(f"Cannot connect to Ollama service: {e}") from e
@@ -55,15 +67,14 @@ class OllamaClient:
             List of model information dictionaries
         """
         try:
-            async with httpx.AsyncClient(timeout=self.timeout) as client:
-                response = await client.get(f"{self.base_url}/api/tags")
+            response = await self.client.get(f"{self.base_url}/api/tags")
 
-                if response.status_code == 200:
-                    data = response.json()
-                    models: list[dict[str, Any]] = data.get("models", [])
-                    return models
-                else:
-                    raise OllamaException(f"Failed to list models: {response.status_code}")
+            if response.status_code == 200:
+                data = response.json()
+                models: list[dict[str, Any]] = data.get("models", [])
+                return models
+            else:
+                raise OllamaException(f"Failed to list models: {response.status_code}")
 
         except httpx.ConnectError as e:
             raise OllamaConnectionError(f"Cannot connect to Ollama service: {e}") from e
@@ -88,16 +99,16 @@ class OllamaClient:
             Response dictionary or None if failed
         """
         try:
-            async with httpx.AsyncClient(timeout=self.timeout) as client:
-                data = {"model": model, "prompt": prompt, "stream": stream, **kwargs}
+            data = {"model": model, "prompt": prompt, "stream": stream, **kwargs}
 
-                response = await client.post(f"{self.base_url}/api/generate", json=data)
+            logger.info(f"Sending request to Ollama: model={model}, stream={stream}, extra_params={kwargs}")
+            response = await self.client.post(f"{self.base_url}/api/generate", json=data)
 
-                if response.status_code == 200:
-                    generated: dict[str, Any] = response.json()
-                    return generated
-                else:
-                    raise OllamaException(f"Generation failed: {response.status_code}")
+            if response.status_code == 200:
+                generated: dict[str, Any] = response.json()
+                return generated
+            else:
+                raise OllamaException(f"Generation failed: {response.status_code}")
 
         except httpx.ConnectError as e:
             raise OllamaConnectionError(f"Cannot connect to Ollama service: {e}") from e
@@ -107,3 +118,184 @@ class OllamaClient:
             raise
         except Exception as e:
             raise OllamaException(f"Error generating with Ollama: {e}") from e
+
+    async def chat(self, model: str, messages: list[dict[str, str]], **kwargs: Any) -> dict[str, Any]:
+        """
+        Have a model write the next message of a chat, through Ollama's /api/chat, which the course does not use: it
+        generates through /api/generate (README.md).
+
+        Args:
+            model: Model name to use
+            messages: The chat's messages, each a role and its content
+            **kwargs: Additional generation parameters
+
+        Returns:
+            Response dictionary, with the message the model wrote
+
+        Raises:
+            OllamaModelNotFound: Ollama does not have the model
+            OllamaException: Ollama does not answer, or fails
+        """
+        try:
+            data = {"model": model, "messages": messages, "stream": False, **kwargs}
+
+            logger.info(f"Sending chat request to Ollama: model={model}")
+            response = await self.client.post(f"{self.base_url}/api/chat", json=data)
+
+            # As Ollama answers a model it does not have, which the course's client reports as any other failure (README.md).
+            if response.status_code == 404:
+                raise OllamaModelNotFound(model)
+            if response.status_code == 200:
+                reply: dict[str, Any] = response.json()
+                return reply
+            else:
+                raise OllamaException(f"Chat failed: {response.status_code}")
+
+        except httpx.ConnectError as e:
+            raise OllamaConnectionError(f"Cannot connect to Ollama service: {e}") from e
+        except httpx.TimeoutException as e:
+            raise OllamaTimeoutError(f"Ollama service timeout: {e}") from e
+        except OllamaException:
+            raise
+        except Exception as e:
+            raise OllamaException(f"Error chatting with Ollama: {e}") from e
+
+    async def chat_stream(
+        self, model: str, messages: list[dict[str, str]], **kwargs: Any
+    ) -> AsyncGenerator[dict[str, Any], None]:
+        """
+        Have a model write the next message of a chat, streamed through Ollama's /api/chat, where the course's streams
+        through /api/generate (README.md).
+
+        Args:
+            model: Model name to use
+            messages: The chat's messages, each a role and its content
+            **kwargs: Additional generation parameters
+
+        Yields:
+            JSON chunks from streaming response, each with part of the message the model writes, the last of them done
+
+        Raises:
+            OllamaModelNotFound: Ollama does not have the model
+            OllamaException: Ollama does not answer, or fails
+        """
+        try:
+            data = {"model": model, "messages": messages, "stream": True, **kwargs}
+
+            logger.info(f"Starting streaming chat: model={model}")
+
+            async with self.client.stream("POST", f"{self.base_url}/api/chat", json=data) as response:
+                if response.status_code == 404:
+                    raise OllamaModelNotFound(model)
+                if response.status_code != 200:
+                    raise OllamaException(f"Streaming chat failed: {response.status_code}")
+
+                done = False
+                async for line in response.aiter_lines():
+                    if line.strip():
+                        try:
+                            chunk: dict[str, Any] = json.loads(line)
+                        except json.JSONDecodeError:
+                            logger.warning(f"Failed to parse streaming chunk: {line}")
+                            continue
+                        # How Ollama reports a failure once the stream has begun, such as its model runner's, which the
+                        # course's client yields as any other chunk (README.md).
+                        if "error" in chunk:
+                            raise OllamaException(f"Streaming chat failed: {chunk['error']}")
+                        done = chunk.get("done") is True
+                        yield chunk
+
+                # Unlike the course's, a stream that ends before Ollama says it is done fails, as it holds only part of
+                # the message (README.md).
+                if not done:
+                    raise OllamaException("Streaming chat ended before the message was done")
+
+        except httpx.ConnectError as e:
+            raise OllamaConnectionError(f"Cannot connect to Ollama service: {e}") from e
+        except httpx.TimeoutException as e:
+            raise OllamaTimeoutError(f"Ollama service timeout: {e}") from e
+        except OllamaException:
+            raise
+        except Exception as e:
+            raise OllamaException(f"Error in streaming chat: {e}") from e
+
+    async def generate_rag_answer(self, query: str, chunks: list[dict[str, Any]], model: str = "llama3.2") -> dict[str, Any]:
+        """
+        Generate a RAG answer using retrieved chunks, with Ollama's structured output feature.
+
+        Args:
+            query: User's question
+            chunks: Retrieved document chunks with metadata
+            model: Model to use for generation
+
+        Returns:
+            Dictionary with answer, sources, confidence, and citations
+        """
+        try:
+            # Use structured output with Pydantic model
+            prompt_data = self.prompt_builder.create_structured_prompt(query, chunks)
+
+            # Generate with structured format. Unlike the course's, with the temperature and top_p among the options, where
+            # Ollama reads them, rather than beside them, where it ignores them, and in a context of the size the settings
+            # fix, which the course leaves to Ollama (README.md).
+            response = await self.chat(
+                model=model,
+                messages=prompt_data["messages"],
+                format=prompt_data["format"],
+                options={"temperature": 0.7, "top_p": 0.9, "num_ctx": self.num_ctx},
+            )
+
+            content = response.get("message", {}).get("content")
+            if content:
+                # Parse the LLM response
+                logger.debug(f"Raw LLM response: {content[:500]}")
+                parsed_response = self.response_parser.parse_structured_response(content)
+                logger.debug(f"Parsed response: {parsed_response}")
+                return parsed_response
+            else:
+                raise OllamaException("No response generated from Ollama")
+
+        # As they are, where the course's wraps them in another, so that a model Ollama does not have is told apart
+        # (README.md).
+        except OllamaException:
+            raise
+        except Exception as e:
+            logger.error(f"Error generating RAG answer: {e}")
+            raise OllamaException(f"Failed to generate RAG answer: {e}") from e
+
+    async def generate_rag_answer_stream(
+        self, query: str, chunks: list[dict[str, Any]], model: str = "llama3.2"
+    ) -> AsyncGenerator[str, None]:
+        """
+        Generate a streaming RAG answer using retrieved chunks.
+
+        Args:
+            query: User's question
+            chunks: Retrieved document chunks with metadata
+            model: Model to use for generation
+
+        Yields:
+            The answer's pieces of text, as the model writes them, where the course's yields Ollama's JSON chunks, so that
+            its caller need not read Ollama's format (README.md)
+
+        Raises:
+            OllamaModelNotFound: Ollama does not have the model
+            OllamaException: Ollama does not answer, or fails, before the answer is done
+        """
+        # Free text, unlike /ask's structured output, as in the course, with the same options as /ask. Its failures come as
+        # they are, where the course's wraps them in another, so that a model Ollama does not have is told apart
+        # (README.md).
+        messages = self.prompt_builder.create_rag_messages(query, chunks)
+
+        async for chunk in self.chat_stream(
+            model=model,
+            messages=messages,
+            options={"temperature": 0.7, "top_p": 0.9, "num_ctx": self.num_ctx},
+        ):
+            text: str = chunk.get("message", {}).get("content", "")
+            if text:
+                yield text
+
+    async def close(self) -> None:
+        """Close the HTTP client."""
+        await self.client.aclose()

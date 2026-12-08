@@ -20,7 +20,8 @@ from tests.fake_jina import Failure, FakeJina, halfway, own_vector
 from tests.papers import chunk_index, content, hold_and_index, paper, words
 
 SEARCH = "/api/v1/hybrid-search/"
-PING = "/api/v1/ping"
+# A request that reaches neither OpenSearch nor Ollama.
+PAPERS = "/api/v1/papers/"
 # What the API answers when OpenSearch fails a Search, whatever the failure, so that its text never reaches the caller.
 UNAVAILABLE = {"detail": "Search service is currently unavailable"}
 # A meaning a test makes Jina embed a text as: a unit vector of jina-embeddings-v3's 1024 dimensions, as Jina's are.
@@ -358,9 +359,9 @@ async def test_the_api_answers_another_request_while_a_search_waits_for_an_opens
         # Well before opensearch-py's timeout, 10 seconds, which a Search that stalls the API would wait out first.
         async with asyncio.timeout(5):
             await asked.wait()
-            ping = await client.get(PING)
+            papers = await client.get(PAPERS)
 
-        assert (ping.status_code, search.done()) == (200, False)
+        assert (papers.status_code, search.done()) == (200, False)
     # OpenSearch then drops the Search's connection, so that the Search answers, and ends with the test.
     await search
 
