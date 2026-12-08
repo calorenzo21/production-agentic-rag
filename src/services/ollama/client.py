@@ -12,6 +12,14 @@ from src.services.ollama.prompts import RAGPromptBuilder, ResponseParser
 logger = logging.getLogger(__name__)
 
 
+def named_as_ollama_lists(model: str) -> str:
+    """
+    A model's name as Ollama lists it: with its tag, which Ollama takes as latest when the name has none. The tag is looked
+    for after the name's last slash, as a registry's host before it may hold a port.
+    """
+    return model if ":" in model.rsplit("/", 1)[-1] else f"{model}:latest"
+
+
 class OllamaClient:
     """Client for interacting with Ollama local LLM service."""
 
@@ -113,6 +121,9 @@ class OllamaClient:
                 # None, when Ollama tells no capabilities, so that the model is left out rather than the listing failing.
                 capabilities: list[str] = response.json().get("capabilities") or []
                 return capabilities
+            # A model removed after Ollama listed it, which has none, so that it is left out rather than the listing failing.
+            elif response.status_code == 404:
+                return []
             else:
                 raise OllamaException(f"Failed to show model {model!r}: {response.status_code}")
 

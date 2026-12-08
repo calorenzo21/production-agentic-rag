@@ -103,9 +103,14 @@ def test_a_real_search_answers_by_words_and_meaning_with_papers_rag_db_holds() -
     assert {hit["arxiv_id"] for hit in found["hits"]} <= held
 
 
-def ollama_model() -> str | None:
-    """The API's OLLAMA_MODEL. A setting missing or empty in .env takes compose.yml's default, which .env.example gives."""
-    return ENV.get("OLLAMA_MODEL") or dotenv_values(REPOSITORY / ".env.example")["OLLAMA_MODEL"]
+def ollama_model() -> str:
+    """
+    The API's OLLAMA_MODEL, named as Ollama lists it: with :latest when it has no tag. A setting missing or empty in .env
+    takes compose.yml's default, which .env.example gives.
+    """
+    model = ENV.get("OLLAMA_MODEL") or dotenv_values(REPOSITORY / ".env.example")["OLLAMA_MODEL"]
+    assert model, "OLLAMA_MODEL is missing from .env.example"
+    return model if ":" in model.rsplit("/", 1)[-1] else f"{model}:latest"
 
 
 def test_a_real_question_gets_an_answer_from_native_ollama_with_ollama_model_and_papers_rag_db_holds_as_sources() -> None:

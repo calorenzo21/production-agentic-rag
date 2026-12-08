@@ -6,7 +6,10 @@ class ModelsResponse(BaseModel):
 
     default: str = Field(
         ...,
-        description="OLLAMA_MODEL, which a question gets when it asks for no model, listed only when Ollama has it",
+        description=(
+            "OLLAMA_MODEL, which a question gets when it asks for no model, named as Ollama lists it, with :latest when it "
+            "has no tag, and listed only when Ollama has it"
+        ),
         examples=["llama3.2:1b"],
     )
     models: list[str] = Field(
