@@ -97,6 +97,14 @@ class OllamaTimeoutError(OllamaException):
     """Exception raised when Ollama service times out."""
 
 
+class OllamaModelNotFound(OllamaException):
+    """Exception raised when Ollama does not have the model asked for, as when it was never pulled."""
+
+    def __init__(self, model: str) -> None:
+        super().__init__(f"Ollama does not have the model {model!r}")
+        self.model = model
+
+
 # General application exceptions
 class ConfigurationError(Exception):
     """Exception raised when configuration is invalid."""

@@ -36,6 +36,18 @@ _Avoid_: Search engine, document store
 A part of a Paper's Content that a Search can match on its own, held in the Index together with the Paper's title and abstract. A Paper without Content has one Chunk: its title and abstract.
 _Avoid_: Passage, segment, fragment
 
+**Answer**:
+A reply the curator writes to a researcher's question from the Chunks that best match it.
+_Avoid_: Response, completion, generation
+
+**Source**:
+A Paper from whose Chunks an Answer was written, whether or not the Answer cites it.
+_Avoid_: Reference, citation, document
+
+**Conversation**:
+A researcher's successive questions and the curator's Answers to them, each Answer written with the earlier ones in mind.
+_Avoid_: Chat, session, thread, dialogue
+
 **Week**:
 A stage of the reference course, identified by its tag.
 _Avoid_: Milestone, phase, sprint

@@ -103,6 +103,26 @@ def test_a_real_search_answers_by_words_and_meaning_with_papers_rag_db_holds() -
     assert {hit["arxiv_id"] for hit in found["hits"]} <= held
 
 
+def test_a_real_question_gets_an_answer_from_native_ollama_with_ollama_model_and_papers_rag_db_holds_as_sources() -> None:
+    # A setting missing or empty in .env takes compose.yml's default, which is the value .env.example gives it.
+    model = ENV.get("OLLAMA_MODEL") or dotenv_values(REPOSITORY / ".env.example")["OLLAMA_MODEL"]
+
+    # As long as the API waits for Ollama, OLLAMA_TIMEOUT by default, as Ollama may load the model first.
+    response = httpx.post("http://localhost:8000/api/v1/ask", json={"query": "What can language models do?"}, timeout=300)
+
+    assert response.status_code == 200, response.text
+    answer = response.json()
+    assert answer["answer"]
+    # Each Source with the PDF link of the Version rag_db holds.
+    held = set(superuser_sql("rag_db", "SELECT arxiv_id, pdf_url FROM papers").splitlines())
+    sources = {f"{source['arxiv_id']}|{source['pdf_url']}" for source in answer["sources"]}
+    assert sources, answer
+    assert sources <= held
+    # The native Ollama keeps the model that wrote the Answer loaded for a while, 5 minutes by default.
+    loaded = httpx.get("http://localhost:11434/api/ps", timeout=10).json()["models"]
+    assert model in {loaded_model["name"] for loaded_model in loaded}
+
+
 def test_the_api_lists_the_papers_rag_db_holds() -> None:
     response = httpx.get("http://localhost:8000/api/v1/papers/", params={"limit": 100}, timeout=10)
 

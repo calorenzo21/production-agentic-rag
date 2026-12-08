@@ -10,9 +10,11 @@ from src import main
 from src.config import get_settings
 from src.db.interfaces.base import BaseDatabase
 from src.services.embeddings.factory import make_embeddings_service
+from src.services.ollama.factory import make_ollama_client
 
 from tests.api.hanging_opensearch import HangingOpenSearch
 from tests.fake_jina import FakeJina
+from tests.fake_ollama import FakeOllama
 
 
 @pytest.fixture(scope="session")
@@ -28,6 +30,21 @@ def api_reaching_the_fake_jina(jina: FakeJina, monkeypatch: pytest.MonkeyPatch) 
     through. In every API test, it passes the fake Jina's, so that no API test reaches the real Jina.
     """
     monkeypatch.setattr(main, "make_embeddings_service", partial(make_embeddings_service, transport=jina.transport))
+
+
+@pytest.fixture
+def ollama() -> FakeOllama:
+    """Ollama, faked at its HTTP edge, which an Ollama client reaches through the fake's transport."""
+    return FakeOllama()
+
+
+@pytest.fixture(autouse=True)
+def api_reaching_the_fake_ollama(ollama: FakeOllama, monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    The API builds its Ollama client at startup with the factory, which takes the transport the client reaches Ollama
+    through. In every API test, it passes the fake Ollama's, so that no API test needs Ollama, a model or the network.
+    """
+    monkeypatch.setattr(main, "make_ollama_client", partial(make_ollama_client, transport=ollama.transport))
 
 
 @pytest.fixture
