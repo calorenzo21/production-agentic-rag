@@ -1,3 +1,4 @@
+import asyncio
 import json
 import logging
 from collections.abc import AsyncGenerator
@@ -9,6 +10,14 @@ from src.exceptions import OllamaConnectionError, OllamaException, OllamaModelNo
 from src.services.ollama.prompts import RAGPromptBuilder, ResponseParser
 
 logger = logging.getLogger(__name__)
+
+
+def named_as_ollama_lists(model: str) -> str:
+    """
+    A model's name as Ollama lists it: with its tag, which Ollama takes as latest when the name has none. The tag is looked
+    for after the name's last slash, as a registry's host before it may hold a port.
+    """
+    return model if ":" in model.rsplit("/", 1)[-1] else f"{model}:latest"
 
 
 class OllamaClient:
@@ -84,6 +93,48 @@ class OllamaClient:
             raise
         except Exception as e:
             raise OllamaException(f"Error listing models: {e}") from e
+
+    async def list_completion_models(self) -> list[str]:
+        """
+        The names of the models Ollama has whose capabilities include completion, which can write an Answer, in the order
+        Ollama lists them. So an embedding-only model, such as bge-m3, is left out. Not in the course, whose Gradio app
+        offers a fixed list of models, some of which Ollama may not have (README.md).
+
+        Raises:
+            OllamaException: Ollama does not answer, or fails
+        """
+        names = [model["name"] for model in await self.list_models()]
+        capabilities_of = dict(zip(names, await asyncio.gather(*(self._capabilities(name) for name in names)), strict=True))
+        return [name for name in names if "completion" in capabilities_of[name]]
+
+    async def _capabilities(self, model: str) -> list[str]:
+        """
+        A model's capabilities, such as completion or embedding, which Ollama tells through /api/show.
+
+        Raises:
+            OllamaException: Ollama does not answer, or fails
+        """
+        try:
+            response = await self.client.post(f"{self.base_url}/api/show", json={"model": model})
+
+            if response.status_code == 200:
+                # None, when Ollama tells no capabilities, so that the model is left out rather than the listing failing.
+                capabilities: list[str] = response.json().get("capabilities") or []
+                return capabilities
+            # A model removed after Ollama listed it, which has none, so that it is left out rather than the listing failing.
+            elif response.status_code == 404:
+                return []
+            else:
+                raise OllamaException(f"Failed to show model {model!r}: {response.status_code}")
+
+        except httpx.ConnectError as e:
+            raise OllamaConnectionError(f"Cannot connect to Ollama service: {e}") from e
+        except httpx.TimeoutException as e:
+            raise OllamaTimeoutError(f"Ollama service timeout: {e}") from e
+        except OllamaException:
+            raise
+        except Exception as e:
+            raise OllamaException(f"Error showing model {model!r}: {e}") from e
 
     async def generate(self, model: str, prompt: str, stream: bool = False, **kwargs: Any) -> dict[str, Any] | None:
         """

@@ -5,11 +5,9 @@ indexed with the indexing module, as the DAG indexes them.
 """
 
 import asyncio
-from collections.abc import Iterator
 
 import pytest
 from httpx import AsyncClient
-from src.config import get_settings
 from src.db.interfaces.base import BaseDatabase
 
 from tests.api.hanging_opensearch import HangingOpenSearch
@@ -50,19 +48,6 @@ COURSE_SYSTEM_PROMPT = (
     "- Always acknowledge uncertainty when the excerpts are ambiguous or incomplete\n"
     "- Prioritize relevance and clarity in your response"
 )
-
-
-@pytest.fixture
-def ollama_model_named_otherwise(monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
-    """
-    OLLAMA_MODEL names another model than the one the course's request fixes, llama3.2:1b. The API reads the settings
-    once per process, so they are read again at its next startup, and again after the test.
-    """
-    model = "qwen2.5:7b"
-    monkeypatch.setenv("OLLAMA_MODEL", model)
-    get_settings.cache_clear()
-    yield model
-    get_settings.cache_clear()
 
 
 async def test_the_answer_comes_with_its_sources_one_per_paper_in_the_order_of_each_papers_best_chunk(
