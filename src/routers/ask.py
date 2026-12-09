@@ -3,11 +3,15 @@ import json
 import logging
 from collections.abc import AsyncGenerator
 from typing import Any
+from uuid import UUID
 
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse
-from src.dependencies import EmbeddingsDep, OllamaDep, OpenSearchDep
-from src.exceptions import OllamaException, OllamaModelNotFound, OpenSearchException
+from src.db.interfaces.base import BaseDatabase
+from src.dependencies import DatabaseDep, EmbeddingsDep, OllamaDep, OpenSearchDep, SettingsDep
+from src.exceptions import ConversationNotFound, OllamaException, OllamaModelNotFound, OpenSearchException
+from src.models.conversation import Answer
+from src.repositories.conversation import ConversationRepository
 from src.schemas.api.ask import AskRequest, AskResponse, Source
 from src.services.embeddings.jina_client import JinaEmbeddingsClient
 from src.services.opensearch.client import OpenSearchClient
@@ -79,12 +83,45 @@ async def _prepare_chunks_and_sources(
     return chunks, list(sources.values()), search_mode
 
 
+async def _history(database: BaseDatabase, conversation_id: UUID | None, count: int) -> list[dict[str, str]]:
+    """
+    The Conversation's latest Answers, at most count, each as its question, as written, then its text, as user and
+    assistant messages, in the order they were saved. No messages for a question that starts a Conversation.
+
+    Raises:
+        ConversationNotFound: PostgreSQL holds no Conversation of that id
+    """
+    if conversation_id is None:
+        return []
+
+    def read() -> list[dict[str, str]]:
+        with database.get_session() as session:
+            latest = ConversationRepository(session).latest_answers(conversation_id, count)
+            return [
+                message
+                for answer in latest
+                for message in ({"role": "user", "content": answer.question}, {"role": "assistant", "content": answer.text})
+            ]
+
+    # In a worker thread, as the Search is, so that while it waits for PostgreSQL, the worker's other requests do not wait
+    # with it (README.md).
+    return await asyncio.to_thread(read)
+
+
+def _save_answer(database: BaseDatabase, answer: Answer, conversation_id: UUID | None) -> UUID:
+    """Save the Answer in the Conversation, or in a new one, and return the Conversation's id."""
+    with database.get_session() as session:
+        return ConversationRepository(session).save_answer(answer, conversation_id)
+
+
 @ask_router.post("/ask", response_model=AskResponse)
 async def ask_question(
     request: AskRequest,
     opensearch_client: OpenSearchDep,
     embeddings_service: EmbeddingsDep,
     ollama_client: OllamaDep,
+    database: DatabaseDep,
+    settings: SettingsDep,
 ) -> AskResponse:
     """
     RAG endpoint for question answering.
@@ -96,38 +133,63 @@ async def ask_question(
     # Unlike the course's, it checks neither OpenSearch's health nor Ollama's before each question: a failure of either
     # tells instead. And no response holds the exception's text, which the course's 500 does (README.md).
     try:
+        # Unlike the course's, which answers each question on its own, the question belongs to a Conversation, whose
+        # earlier questions and Answers the Answer is written with, read before the Search, so that a Conversation that
+        # does not exist costs none (README.md).
+        history = await _history(database, request.conversation_id, settings.ollama_history_answers)
+
         # Prepare chunks and sources using shared function
         chunks, sources, search_mode = await _prepare_chunks_and_sources(request, opensearch_client, embeddings_service)
 
-        if not chunks:
-            logger.warning(f"No chunks found for query: {request.query}")
-            return AskResponse(
-                query=request.query,
-                answer="I couldn't find any relevant information in the papers to answer your question.",
-                sources=[],
-                chunks_used=0,
-                search_mode=search_mode,
+        if chunks:
+            logger.info(f"Retrieved {len(chunks)} chunks, generating answer with {request.model}")
+
+            # Generate answer using LLM
+            rag_response = await ollama_client.generate_rag_answer(
+                query=request.query, chunks=chunks, model=request.model, history=history
             )
 
-        logger.info(f"Retrieved {len(chunks)} chunks, generating answer with {request.model}")
+            logger.debug(f"RAG response: {rag_response}")
+            text = rag_response.get("answer", "Unable to generate answer")
+        else:
+            logger.warning(f"No chunks found for query: {request.query}")
+            text = "I couldn't find any relevant information in the papers to answer your question."
 
-        # Generate answer using LLM
-        rag_response = await ollama_client.generate_rag_answer(query=request.query, chunks=chunks, model=request.model)
-
-        logger.debug(f"RAG response: {rag_response}")
+        # The question as written, until a follow-up is rewritten into a standalone question.
+        search_query = request.query
+        # Once complete, the no-Chunk Answer too, as it is what the researcher sees. A failure before leaves the
+        # Conversation as it was, and a failed first question leaves none (README.md).
+        answer = Answer(
+            question=request.query,
+            search_query=search_query,
+            text=text,
+            sources=[source.model_dump() for source in sources],
+            model=request.model,
+            top_k=request.top_k,
+            use_hybrid=request.use_hybrid,
+            categories=request.categories,
+            search_mode=search_mode,
+        )
+        # In a worker thread, as the Search is, so that while it waits for PostgreSQL, the worker's other requests do not
+        # wait with it (README.md).
+        conversation_id = await asyncio.to_thread(_save_answer, database, answer, request.conversation_id)
 
         # Prepare response using pre-built sources
         response = AskResponse(
             query=request.query,
-            answer=rag_response.get("answer", "Unable to generate answer"),
+            answer=text,
             sources=sources,  # Use sources from search results
             chunks_used=len(chunks),
             search_mode=search_mode,
+            search_query=search_query,
+            conversation_id=conversation_id,
         )
 
         logger.info(f"Successfully generated answer for query: '{request.query}'")
         return response
 
+    except ConversationNotFound as e:
+        raise HTTPException(status_code=404, detail="Conversation not found") from e
     except OpenSearchException as e:
         logger.error(f"Search error in ask endpoint: {e}")
         raise HTTPException(status_code=503, detail="Search service is currently unavailable") from e

@@ -1,7 +1,7 @@
 import asyncio
 import json
 import logging
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Sequence
 from typing import Any
 
 import httpx
@@ -270,7 +270,13 @@ class OllamaClient:
         except Exception as e:
             raise OllamaException(f"Error in streaming chat: {e}") from e
 
-    async def generate_rag_answer(self, query: str, chunks: list[dict[str, Any]], model: str = "llama3.2") -> dict[str, Any]:
+    async def generate_rag_answer(
+        self,
+        query: str,
+        chunks: list[dict[str, Any]],
+        model: str = "llama3.2",
+        history: Sequence[dict[str, str]] = (),
+    ) -> dict[str, Any]:
         """
         Generate a RAG answer using retrieved chunks, with Ollama's structured output feature.
 
@@ -278,13 +284,15 @@ class OllamaClient:
             query: User's question
             chunks: Retrieved document chunks with metadata
             model: Model to use for generation
+            history: The Conversation's earlier questions and Answers, as user and assistant messages, which the course
+                does not have, as it answers each question on its own (README.md)
 
         Returns:
             Dictionary with answer, sources, confidence, and citations
         """
         try:
             # Use structured output with Pydantic model
-            prompt_data = self.prompt_builder.create_structured_prompt(query, chunks)
+            prompt_data = self.prompt_builder.create_structured_prompt(query, chunks, history)
 
             # Generate with structured format. Unlike the course's, with the temperature and top_p among the options, where
             # Ollama reads them, rather than beside them, where it ignores them, and in a context of the size the settings

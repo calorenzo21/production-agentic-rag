@@ -92,8 +92,8 @@ class FakeOllama:
     model writes it but those the test says Ollama lacks, so that a test of a question need not say which models Ollama
     has. Through /api/tags, it lists only the models the test says it has, and through /api/show, it tells each one's
     capabilities, which the test chose, but for a model it lacks. It fails every request, or those to one path, once the
-    test says so, though /api/version only when it is down, breaks off or stalls every stream once the test says so, and
-    keeps the body of each chat request it received.
+    test says so, though /api/version only when it is down, until the test says it recovers, breaks off or stalls every
+    stream once the test says so, and keeps the body of each chat request it received.
     """
 
     def __init__(self) -> None:
@@ -138,6 +138,11 @@ class FakeOllama:
         """Fail every request from now on, or only those to the path given, such as /api/show."""
         self.failure = failure
         self.failing_path = on
+
+    def recovers(self) -> None:
+        """Answer every request again from now on, as Ollama does once it is back."""
+        self.failure = None
+        self.failing_path = None
 
     def breaks_off(self, how: BreakOff, *, after: int = 1) -> None:
         """Break off every stream from now on, once it has written so many pieces of text, its first by default."""

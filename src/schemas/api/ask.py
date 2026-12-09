@@ -1,3 +1,5 @@
+from uuid import UUID
+
 from pydantic import BaseModel, ConfigDict, Field
 from src.config import get_settings
 
@@ -14,6 +16,10 @@ class AskRequest(BaseModel):
         description="Ollama model to use for generation, OLLAMA_MODEL by default",
     )
     categories: list[str] | None = Field(None, description="Filter by arXiv categories")
+    # Not in the course, which answers each question on its own (README.md).
+    conversation_id: UUID | None = Field(
+        None, description="The Conversation the question continues. Without one, the question starts a new Conversation"
+    )
 
     model_config = ConfigDict(
         json_schema_extra={
@@ -23,6 +29,7 @@ class AskRequest(BaseModel):
                 "use_hybrid": True,
                 "model": "llama3.2:1b",
                 "categories": ["cs.AI", "cs.LG"],
+                "conversation_id": "0c7f3e2a-5b1d-4f8e-9a6c-2d4b8e1f7a90",
             }
         }
     )
@@ -45,6 +52,9 @@ class AskResponse(BaseModel):
     sources: list[Source] = Field(..., description="Source papers, each once, in the order of its best chunk")
     chunks_used: int = Field(..., description="Number of chunks used for generation")
     search_mode: str = Field(..., description="Search mode used: bm25 or hybrid")
+    # Not in the course, which answers each question on its own (README.md).
+    search_query: str = Field(..., description="The question the Search used: the question as written")
+    conversation_id: UUID = Field(..., description="The Conversation the Answer was saved in, new when the question gave none")
 
     model_config = ConfigDict(
         json_schema_extra={
@@ -65,6 +75,8 @@ class AskResponse(BaseModel):
                 ],
                 "chunks_used": 3,
                 "search_mode": "hybrid",
+                "search_query": "What are transformers in machine learning?",
+                "conversation_id": "0c7f3e2a-5b1d-4f8e-9a6c-2d4b8e1f7a90",
             }
         }
     )

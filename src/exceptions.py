@@ -13,6 +13,10 @@ class PaperNotSaved(RepositoryException):
     """Exception raised when paper data is not saved."""
 
 
+class ConversationNotFound(RepositoryException):
+    """Exception raised when PostgreSQL holds no Conversation of the id asked for, as when none was ever saved."""
+
+
 class ParsingException(Exception):
     """Base exception for parsing-related errors."""
 

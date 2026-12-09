@@ -1,0 +1,47 @@
+import uuid
+from datetime import datetime
+from typing import Any
+
+from sqlalchemy import JSON, Boolean, DateTime, ForeignKey, Integer, String, Text, func
+from sqlalchemy.dialects.postgresql import UUID
+from sqlalchemy.orm import Mapped, mapped_column
+from src.models.base import Base
+
+
+# Not in the course, which answers each question on its own (README.md).
+class Conversation(Base):
+    """A researcher's successive questions and the Answers to them. It exists once its first Answer is saved."""
+
+    __tablename__ = "conversations"
+
+    # The same kind of UUID as a Paper's.
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    # When its first Answer was saved, in the same transaction, so at the same time as the Answer.
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+
+class Answer(Base):
+    """An Answer saved in its Conversation, once complete, with the question it replies to and what it was written with."""
+
+    __tablename__ = "answers"
+
+    # In the order the Answers were saved, which is their order in their Conversation.
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    conversation_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("conversations.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    # The question as the researcher wrote it, and the standalone question it was found with.
+    question: Mapped[str] = mapped_column(Text, nullable=False)
+    search_query: Mapped[str] = mapped_column(Text, nullable=False)
+    text: Mapped[str] = mapped_column(Text, nullable=False)
+    # The Sources as they were shown, each with its arXiv ID, title and PDF link, copied rather than referenced, so that a
+    # Paper's later Version does not change an earlier Answer.
+    sources: Mapped[list[dict[str, Any]]] = mapped_column(JSON, nullable=False)
+    # The settings it was answered with.
+    model: Mapped[str] = mapped_column(String, nullable=False)
+    top_k: Mapped[int] = mapped_column(Integer, nullable=False)
+    use_hybrid: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    # NULL without Categories, rather than JSON's null.
+    categories: Mapped[list[str] | None] = mapped_column(JSON(none_as_null=True), nullable=True)
+    search_mode: Mapped[str] = mapped_column(String, nullable=False)
+    saved_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)

@@ -1,5 +1,6 @@
 import json
 import re
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -60,35 +61,44 @@ class RAGPromptBuilder:
 
         return prompt
 
-    def create_rag_messages(self, query: str, chunks: list[dict[str, Any]]) -> list[dict[str, str]]:
+    def create_rag_messages(
+        self, query: str, chunks: list[dict[str, Any]], history: Sequence[dict[str, str]] = ()
+    ) -> list[dict[str, str]]:
         """Create the messages of a RAG prompt for Ollama's /api/chat, which the course does not use (README.md): the
-        system prompt as the system message, then the retrieved chunks and the query as the user message.
+        system prompt as the system message, then the history, then the retrieved chunks and the query as the user message.
 
         Args:
             query: User's question
             chunks: List of retrieved chunks with metadata from OpenSearch
+            history: The Conversation's earlier questions and Answers, as user and assistant messages, which the course
+                does not have, as it answers each question on its own (README.md)
 
         Returns:
             The chat's messages, each a role and its content
         """
         return [
             {"role": "system", "content": self.system_prompt},
+            *history,
             {"role": "user", "content": self.create_rag_prompt(query, chunks)},
         ]
 
-    def create_structured_prompt(self, query: str, chunks: list[dict[str, Any]]) -> dict[str, Any]:
+    def create_structured_prompt(
+        self, query: str, chunks: list[dict[str, Any]], history: Sequence[dict[str, str]] = ()
+    ) -> dict[str, Any]:
         """Create a prompt for Ollama with structured output format.
 
         Args:
             query: User's question
             chunks: List of retrieved chunks
+            history: The Conversation's earlier questions and Answers, as user and assistant messages, which the course
+                does not have (README.md)
 
         Returns:
             Dictionary with the chat's messages and format schema for Ollama
         """
         # Return messages with Pydantic model schema for structured output
         return {
-            "messages": self.create_rag_messages(query, chunks),
+            "messages": self.create_rag_messages(query, chunks, history),
             "format": RAGResponse.model_json_schema(),
         }
 
