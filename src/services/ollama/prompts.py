@@ -1,11 +1,6 @@
-import json
-import re
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
-
-from pydantic import ValidationError
-from src.schemas.ollama import RAGResponse
 
 
 class RAGPromptBuilder:
@@ -107,75 +102,3 @@ class RAGPromptBuilder:
                 ),
             },
         ]
-
-    def create_structured_prompt(
-        self, query: str, chunks: list[dict[str, Any]], history: Sequence[dict[str, str]] = ()
-    ) -> dict[str, Any]:
-        """Create a prompt for Ollama with structured output format.
-
-        Args:
-            query: User's question
-            chunks: List of retrieved chunks
-            history: The Conversation's earlier questions and Answers, as user and assistant messages, which the course
-                does not have (README.md)
-
-        Returns:
-            Dictionary with the chat's messages and format schema for Ollama
-        """
-        # Return messages with Pydantic model schema for structured output
-        return {
-            "messages": self.create_rag_messages(query, chunks, history),
-            "format": RAGResponse.model_json_schema(),
-        }
-
-
-class ResponseParser:
-    """Parser for LLM responses."""
-
-    @staticmethod
-    def parse_structured_response(response: str) -> dict[str, Any]:
-        """Parse a structured response from Ollama.
-
-        Args:
-            response: Raw LLM response string
-
-        Returns:
-            Dictionary with parsed response
-        """
-        try:
-            # Try to parse as JSON and validate with Pydantic
-            parsed_json = json.loads(response)
-            validated_response = RAGResponse(**parsed_json)
-            return validated_response.model_dump()
-        except (json.JSONDecodeError, ValidationError):
-            # Fallback: try to extract JSON from the response
-            return ResponseParser._extract_json_fallback(response)
-
-    @staticmethod
-    def _extract_json_fallback(response: str) -> dict[str, Any]:
-        """Extract JSON from response text as fallback.
-
-        Args:
-            response: Raw response text
-
-        Returns:
-            Dictionary with extracted content or fallback
-        """
-        # Try to find JSON in the response
-        json_match = re.search(r"\{.*\}", response, re.DOTALL)
-        if json_match:
-            try:
-                parsed = json.loads(json_match.group())
-                # Validate with Pydantic, using defaults for missing fields
-                validated = RAGResponse(**parsed)
-                return validated.model_dump()
-            except (json.JSONDecodeError, ValidationError):
-                pass
-
-        # Final fallback: return response as plain text
-        return {
-            "answer": response,
-            "sources": [],
-            "confidence": "low",
-            "citations": [],
-        }

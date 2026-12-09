@@ -199,13 +199,10 @@ async def ask_question(
         if chunks:
             logger.info(f"Retrieved {len(chunks)} chunks, generating answer with {request.model}")
 
-            # Generate answer using LLM
-            rag_response = await ollama_client.generate_rag_answer(
+            # Generate answer using LLM, as free text, where the course's keeps the answer of its structured output (README.md)
+            text = await ollama_client.generate_rag_answer(
                 query=request.query, chunks=chunks, model=request.model, history=history
             )
-
-            logger.debug(f"RAG response: {rag_response}")
-            text = rag_response.get("answer", "Unable to generate answer")
         else:
             logger.warning(f"No chunks found for query: {search_query}")
             text = "I couldn't find any relevant information in the papers to answer your question."

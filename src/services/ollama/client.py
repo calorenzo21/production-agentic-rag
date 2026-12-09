@@ -9,7 +9,7 @@ from pydantic import ValidationError
 from src.config import Settings
 from src.exceptions import OllamaConnectionError, OllamaException, OllamaModelNotFound, OllamaTimeoutError
 from src.schemas.ollama import StandaloneQuestion
-from src.services.ollama.prompts import RAGPromptBuilder, ResponseParser
+from src.services.ollama.prompts import RAGPromptBuilder
 
 logger = logging.getLogger(__name__)
 
@@ -38,7 +38,6 @@ class OllamaClient:
         self.client = httpx.AsyncClient(timeout=self.timeout, transport=transport)
         self.num_ctx = settings.ollama_num_ctx
         self.prompt_builder = RAGPromptBuilder()
-        self.response_parser = ResponseParser()
 
     async def health_check(self) -> dict[str, Any]:
         """
@@ -292,12 +291,15 @@ class OllamaClient:
             OllamaException: Ollama does not answer, or fails
         """
         # As structured output, so that the model writes the question alone, without a preamble or quotes. At
-        # temperature 0, so that a follow-up gets the same standalone question each time, in the Answer's context.
+        # temperature 0, so that a follow-up gets the same standalone question each time, in the Answer's context. And at
+        # most 128 tokens, far more than a question needs, as Ollama holds the model to the schema until its JSON is
+        # closed, which a model may never do: a rewrite cut off there holds no question, so the follow-up is searched as
+        # written.
         response = await self.chat(
             model=model,
             messages=self.prompt_builder.create_standalone_question_messages(question, history),
             format=StandaloneQuestion.model_json_schema(),
-            options={"temperature": 0, "num_ctx": self.num_ctx},
+            options={"temperature": 0, "num_ctx": self.num_ctx, "num_predict": 128},
         )
         try:
             rewrite = StandaloneQuestion.model_validate_json(response.get("message", {}).get("content", ""))
@@ -312,9 +314,9 @@ class OllamaClient:
         chunks: list[dict[str, Any]],
         model: str = "llama3.2",
         history: Sequence[dict[str, str]] = (),
-    ) -> dict[str, Any]:
+    ) -> str:
         """
-        Generate a RAG answer using retrieved chunks, with Ollama's structured output feature.
+        Generate a RAG answer using retrieved chunks.
 
         Args:
             query: User's question
@@ -324,29 +326,19 @@ class OllamaClient:
                 does not have, as it answers each question on its own (README.md)
 
         Returns:
-            Dictionary with answer, sources, confidence, and citations
+            The Answer's text, as the model wrote it, where the course's returns its structured output, whose answer alone
+            /ask keeps (README.md)
+
+        Raises:
+            OllamaModelNotFound: Ollama does not have the model
+            OllamaException: Ollama does not answer, or fails, or the model writes nothing
         """
         try:
-            # Use structured output with Pydantic model
-            prompt_data = self.prompt_builder.create_structured_prompt(query, chunks, history)
+            response = await self.chat(**self._answer_request(query, chunks, model, history))
 
-            # Generate with structured format. Unlike the course's, with the temperature and top_p among the options, where
-            # Ollama reads them, rather than beside them, where it ignores them, and in a context of the size the settings
-            # fix, which the course leaves to Ollama (README.md).
-            response = await self.chat(
-                model=model,
-                messages=prompt_data["messages"],
-                format=prompt_data["format"],
-                options={"temperature": 0.7, "top_p": 0.9, "num_ctx": self.num_ctx},
-            )
-
-            content = response.get("message", {}).get("content")
+            content: str = response.get("message", {}).get("content", "")
             if content:
-                # Parse the LLM response
-                logger.debug(f"Raw LLM response: {content[:500]}")
-                parsed_response = self.response_parser.parse_structured_response(content)
-                logger.debug(f"Parsed response: {parsed_response}")
-                return parsed_response
+                return content
             else:
                 raise OllamaException("No response generated from Ollama")
 
@@ -383,19 +375,28 @@ class OllamaClient:
             OllamaModelNotFound: Ollama does not have the model
             OllamaException: Ollama does not answer, or fails, before the answer is done
         """
-        # Free text, unlike /ask's structured output, as in the course, with the same options as /ask. Its failures come as
-        # they are, where the course's wraps them in another, so that a model Ollama does not have is told apart
-        # (README.md).
-        messages = self.prompt_builder.create_rag_messages(query, chunks, history)
-
-        async for chunk in self.chat_stream(
-            model=model,
-            messages=messages,
-            options={"temperature": 0.7, "top_p": 0.9, "num_ctx": self.num_ctx},
-        ):
+        # Its failures come as they are, where the course's wraps them in another, so that a model Ollama does not have is
+        # told apart (README.md).
+        async for chunk in self.chat_stream(**self._answer_request(query, chunks, model, history)):
             text: str = chunk.get("message", {}).get("content", "")
             if text:
                 yield text
+
+    def _answer_request(
+        self, query: str, chunks: list[dict[str, Any]], model: str, history: Sequence[dict[str, str]]
+    ) -> dict[str, Any]:
+        """
+        The request that has a model write an Answer, the same for /ask and /stream but for streaming: free text, where the
+        course's /ask asks for structured output, whose JSON a model may never close, so that it keeps writing until the
+        client's timeout. Unlike the course's too, with the temperature and top_p among the options, where Ollama reads
+        them, rather than beside them, where it ignores them, and in a context of the size the settings fix, which the
+        course leaves to Ollama (README.md).
+        """
+        return {
+            "model": model,
+            "messages": self.prompt_builder.create_rag_messages(query, chunks, history),
+            "options": {"temperature": 0.7, "top_p": 0.9, "num_ctx": self.num_ctx},
+        }
 
     async def close(self) -> None:
         """Close the HTTP client."""

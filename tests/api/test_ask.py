@@ -21,6 +21,7 @@ from tests.fake_ollama import FakeOllama
 from tests.papers import content, hold_and_index, paper, words
 
 ASK = "/api/v1/ask"
+STREAM = "/api/v1/stream"
 # A request that reaches neither OpenSearch nor Ollama.
 PAPERS = "/api/v1/papers/"
 # A question asked by words alone, so that the Chunks it matches come back in the order of their BM25 scores.
@@ -123,6 +124,25 @@ async def test_ollama_receives_the_course_system_prompt_then_the_chunks_and_the_
     )
 
 
+async def test_the_answer_is_the_free_text_its_model_wrote_from_the_request_stream_sends_but_not_streamed(
+    client: AsyncClient, database: BaseDatabase, ollama: FakeOllama
+) -> None:
+    await hold_and_index(database, paper("2411.00001", title="Attention in transformers"))
+    ollama.writes("Attention", " weighs words", " [arXiv:2411.00001].")
+
+    answer = (await client.post(ASK, json={"query": "attention"})).json()
+    await client.post(STREAM, json={"query": "attention"})
+
+    # Without the course's structured output, whose JSON a model such as llama3.2:1b at times never closes, so that it
+    # keeps writing until OLLAMA_TIMEOUT, where in free text it stops on its own.
+    asked, streamed = ollama.chat_requests
+    assert (answer["answer"], "format" in asked, asked) == (
+        "Attention weighs words [arXiv:2411.00001].",
+        False,
+        {**streamed, "stream": False},
+    )
+
+
 async def test_the_default_model_is_ollama_model_and_a_question_can_ask_for_another(
     ollama_model_named_otherwise: str, client: AsyncClient, database: BaseDatabase, ollama: FakeOllama
 ) -> None:
@@ -188,6 +208,17 @@ async def test_a_question_answers_503_without_the_exceptions_text_when_ollama_do
 ) -> None:
     await hold_and_index(database, paper("2411.00001", title="Attention in transformers"))
     ollama.keeps_failing(failure)
+
+    response = await client.post(ASK, json={"query": "attention"})
+
+    assert (response.status_code, response.json()) == (503, LLM_UNAVAILABLE)
+
+
+async def test_a_question_answers_503_when_its_model_writes_an_empty_answer(
+    client: AsyncClient, database: BaseDatabase, ollama: FakeOllama
+) -> None:
+    await hold_and_index(database, paper("2411.00001", title="Attention in transformers"))
+    ollama.writes("")
 
     response = await client.post(ASK, json={"query": "attention"})
 
@@ -402,8 +433,9 @@ async def test_a_follow_up_is_rewritten_with_the_last_10_questions_and_answers_i
                 {"role": "assistant", "content": f"Answer {number}"},
             )
         ],
-        # At temperature 0, so that a follow-up gets the same standalone question each time, in the Answer's context.
-        {"temperature": 0, "num_ctx": 16384},
+        # At temperature 0, so that a follow-up gets the same standalone question each time, in the Answer's context, and
+        # bounded at 128 tokens, so that a model that never closes its JSON is stopped within seconds.
+        {"temperature": 0, "num_ctx": 16384, "num_predict": 128},
     )
     # Which holds the follow-up as written.
     assert "Attention 12?" in last["content"]

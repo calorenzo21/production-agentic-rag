@@ -235,7 +235,7 @@ class FakeOllama:
             return httpx.Response(200, headers={"Content-Type": "application/x-ndjson"}, stream=stream)
         message = "".join(pieces)
         # Asked for a structured output, a model writes JSON that its schema allows: the message, in the property the
-        # schema requires, such as the Answer's answer.
+        # schema requires, such as a standalone question's question.
         asked_for_structured_output = "format" in body and as_structured_output
         content = json.dumps({body["format"]["required"][0]: message}) if asked_for_structured_output else message
         return httpx.Response(200, json={**_reply(model, content), "done": True, "done_reason": "stop"})

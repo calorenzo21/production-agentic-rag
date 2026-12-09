@@ -162,8 +162,8 @@ def test_a_follow_up_in_the_real_questions_conversation_gets_an_answer_and_a_sea
 ) -> None:
     question = "What are their limitations?"
 
-    # Through /stream, the interface's endpoint, whose free text llama3.2:1b ends, where /ask's structured output at
-    # times keeps it writing until OLLAMA_TIMEOUT.
+    # Through /stream, the interface's endpoint, so that each endpoint answers a real question against the native
+    # Ollama, as the real question goes through /ask.
     sent = stream({"query": question, "conversation_id": real_answer["conversation_id"]})
 
     first, last = sent[0], sent[-1]

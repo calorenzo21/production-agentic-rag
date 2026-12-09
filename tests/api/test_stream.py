@@ -137,26 +137,6 @@ async def test_the_answer_comes_in_the_course_events_with_its_sources_as_papers_
     ]
 
 
-async def test_ollama_receives_the_prompt_of_ask_as_free_text_with_the_course_sampling_in_a_context_of_16384_tokens(
-    client: AsyncClient, database: BaseDatabase, ollama: FakeOllama
-) -> None:
-    await hold_and_index(
-        database,
-        paper("2411.00001", title="Attention in transformers", abstract="Attention weighs words."),
-        paper("2411.00002", title="Recurrent networks", abstract="Some attention."),
-    )
-
-    await client.post(ASK, json={"query": "attention", **BY_WORDS_ALONE})
-    await client.post(STREAM, json={"query": "attention", **BY_WORDS_ALONE})
-
-    asked, streamed = ollama.chat_requests
-    # The course's system prompt, then the Chunks and the question, as /ask's tests find them.
-    assert streamed["messages"] == asked["messages"]
-    # Free text, where /ask asks for the course's structured output. The course's temperature and top_p, which Ollama
-    # applies only among the options, and the context, fixed, which Ollama would otherwise choose from the memory available.
-    assert ("format" in streamed, streamed.get("options")) == (False, {"temperature": 0.7, "top_p": 0.9, "num_ctx": 16384})
-
-
 async def test_the_stream_is_declared_as_a_server_sent_event_stream(
     client: AsyncClient, database: BaseDatabase, ollama: FakeOllama
 ) -> None:
