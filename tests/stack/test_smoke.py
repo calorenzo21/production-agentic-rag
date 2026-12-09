@@ -113,23 +113,64 @@ def ollama_model() -> str:
     return model if ":" in model.rsplit("/", 1)[-1] else f"{model}:latest"
 
 
-def test_a_real_question_gets_an_answer_from_native_ollama_with_ollama_model_and_papers_rag_db_holds_as_sources() -> None:
-    model = ollama_model()
+def ask(question: dict[str, str]) -> httpx.Response:
+    """Ask the API a question through /ask, as long as it waits for Ollama, OLLAMA_TIMEOUT by default."""
+    return httpx.post("http://localhost:8000/api/v1/ask", json=question, timeout=300)
 
-    # As long as the API waits for Ollama, OLLAMA_TIMEOUT by default, as Ollama may load the model first.
-    response = httpx.post("http://localhost:8000/api/v1/ask", json={"query": "What can language models do?"}, timeout=300)
+
+@pytest.fixture(scope="module")
+def real_answer() -> dict:
+    """
+    A real question's Answer, from the native Ollama, with OLLAMA_MODEL, which may load the model first. Its Conversation
+    stays in rag_db, as the API cannot delete one yet.
+    """
+    response = ask({"query": "What can language models do?"})
 
     assert response.status_code == 200, response.text
-    answer = response.json()
-    assert answer["answer"]
+    return response.json()
+
+
+def test_a_real_question_gets_an_answer_from_native_ollama_with_ollama_model_and_papers_rag_db_holds_as_sources(
+    real_answer: dict,
+) -> None:
+    model = ollama_model()
+
+    assert real_answer["answer"]
     # Each Source with the PDF link of the Version rag_db holds.
     held = set(superuser_sql("rag_db", "SELECT arxiv_id, pdf_url FROM papers").splitlines())
-    sources = {f"{source['arxiv_id']}|{source['pdf_url']}" for source in answer["sources"]}
-    assert sources, answer
+    sources = {f"{source['arxiv_id']}|{source['pdf_url']}" for source in real_answer["sources"]}
+    assert sources, real_answer
     assert sources <= held
     # The native Ollama keeps the model that wrote the Answer loaded for a while, 5 minutes by default.
     loaded = httpx.get("http://localhost:11434/api/ps", timeout=10).json()["models"]
     assert model in {loaded_model["name"] for loaded_model in loaded}
+
+
+def stream(question: dict[str, str]) -> list[dict]:
+    """
+    Ask the API a question through /stream, as long as it waits for Ollama, OLLAMA_TIMEOUT by default, and return its
+    events, each the JSON its data holds, in the order they came.
+    """
+    response = httpx.post("http://localhost:8000/api/v1/stream", json=question, timeout=300)
+
+    assert response.status_code == 200, response.text
+    return [json.loads(event.removeprefix("data: ")) for event in response.text.split("\n\n") if event]
+
+
+def test_a_follow_up_in_the_real_questions_conversation_gets_an_answer_and_a_search_query_of_its_own(
+    real_answer: dict,
+) -> None:
+    question = "What are their limitations?"
+
+    # Through /stream, the interface's endpoint, whose free text llama3.2:1b ends, where /ask's structured output at
+    # times keeps it writing until OLLAMA_TIMEOUT.
+    sent = stream({"query": question, "conversation_id": real_answer["conversation_id"]})
+
+    first, last = sent[0], sent[-1]
+    assert first["conversation_id"] == real_answer["conversation_id"]
+    assert (last.get("done"), bool(last.get("answer"))) == (True, True), last
+    # The standalone question the model rewrote it into, as its words name nothing to search for.
+    assert first["search_query"] not in {question, real_answer["search_query"]}, first
 
 
 def test_the_api_names_ollama_model_as_the_default_among_the_models_native_ollama_has_that_can_write_an_answer() -> None:

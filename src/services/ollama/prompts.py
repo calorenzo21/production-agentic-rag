@@ -15,6 +15,8 @@ class RAGPromptBuilder:
         """Initialize the prompt builder."""
         self.prompts_dir = Path(__file__).parent / "prompts"
         self.system_prompt = self._load_system_prompt()
+        # The repository's own, as the course rewrites no question (README.md).
+        self.standalone_question_prompt = (self.prompts_dir / "standalone_question.txt").read_text().strip()
 
     def _load_system_prompt(self) -> str:
         """Load the system prompt from the text file.
@@ -80,6 +82,30 @@ class RAGPromptBuilder:
             {"role": "system", "content": self.system_prompt},
             *history,
             {"role": "user", "content": self.create_rag_prompt(query, chunks)},
+        ]
+
+    def create_standalone_question_messages(self, question: str, history: Sequence[dict[str, str]]) -> list[dict[str, str]]:
+        """Create the messages that ask a model to rewrite a follow-up into a standalone question, which the Search uses.
+        Not in the course, which answers each question on its own (README.md): the repository's own prompt as the system
+        message, then the history, then the follow-up, as written, as the user message.
+
+        Args:
+            question: The follow-up, as written
+            history: The Conversation's earlier questions and Answers, as user and assistant messages
+
+        Returns:
+            The chat's messages, each a role and its content
+        """
+        return [
+            {"role": "system", "content": self.standalone_question_prompt},
+            *history,
+            {
+                "role": "user",
+                "content": (
+                    f"Follow-up question: {question}\n\n"
+                    "Rewrite the follow-up question as a standalone question. Reply with the standalone question only."
+                ),
+            },
         ]
 
     def create_structured_prompt(

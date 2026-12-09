@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from collections import deque
 from collections.abc import AsyncIterator
 from enum import Enum
 from typing import Any
@@ -48,16 +49,17 @@ class _Stream(httpx.AsyncByteStream):
     model writes, then one that says it is done. It tells the fake when a client closes it before Ollama is through with it.
     """
 
-    def __init__(self, fake: "FakeOllama", model: str, request: httpx.Request) -> None:
+    def __init__(self, fake: "FakeOllama", model: str, pieces: tuple[str, ...], request: httpx.Request) -> None:
         self._fake = fake
         self._model = model
+        self._pieces = pieces
         self._request = request
         # Whether Ollama is through with the Answer, having written it whole, or broken it off.
         self._through = False
 
     async def __aiter__(self) -> AsyncIterator[bytes]:
         fake = self._fake
-        for written, piece in enumerate(fake.pieces):
+        for written, piece in enumerate(self._pieces):
             if fake.break_off is not None and written == fake.pieces_before_break_off:
                 self._through = True
                 if fake.break_off is BreakOff.DISCONNECTS:
@@ -87,20 +89,25 @@ class _Stream(httpx.AsyncByteStream):
 class FakeOllama:
     """
     Ollama's API over HTTP, as the native Ollama serves it. It tells its version through /api/version, which the health
-    check asks for, and through /api/chat, a model writes the Answer the test chose, as the structured output the request
-    asks for, or else as text, whole, or streamed in its pieces, one JSON line each, then a line that says it is done. Any
-    model writes it but those the test says Ollama lacks, so that a test of a question need not say which models Ollama
-    has. Through /api/tags, it lists only the models the test says it has, and through /api/show, it tells each one's
-    capabilities, which the test chose, but for a model it lacks. It fails every request, or those to one path, once the
-    test says so, though /api/version only when it is down, until the test says it recovers, breaks off or stalls every
-    stream once the test says so, and keeps the body of each chat request it received.
+    check asks for, and through /api/chat, a model writes the Answer the test chose, or the message the test chose for that
+    request, as the structured output the request asks for, or else as text, whole, or streamed in its pieces, one JSON
+    line each, then a line that says it is done. Any model writes it but those the test says Ollama lacks, so that a test
+    of a question need not say which models Ollama has. Through /api/tags, it lists only the models the test says it has,
+    and through /api/show, it tells each one's capabilities, which the test chose, but for a model it lacks. It fails the
+    next requests, or every request, or those to one path, once the test says so, though /api/version only when it is
+    down, until the test says it recovers, breaks off or stalls every stream once the test says so, and keeps the body of
+    each chat request it received.
     """
 
     def __init__(self) -> None:
         self.pieces: tuple[str, ...] = AN_ANSWER_IN_PIECES
+        # The messages the next chat requests' models write, one each, in order, before the Answer again, each with whether
+        # it is written as the structured output the request asks for.
+        self.next_messages: deque[tuple[str, bool]] = deque()
         self.lacking: set[str] = set()
         # The models Ollama lists, in the order it lists them, each with its capabilities.
         self.listed: dict[str, tuple[str, ...]] = {}
+        self.next_failures: deque[Failure] = deque()
         self.failure: Failure | None = None
         # The path of the requests that fail, or None when every request does.
         self.failing_path: str | None = None
@@ -120,6 +127,14 @@ class FakeOllama:
         """Have every model write the Answer these pieces of text make, in which a streamed Answer comes."""
         self.pieces = pieces
 
+    def writes_next(self, *messages: str, as_structured_output: bool = True) -> None:
+        """
+        Have the models of the next chat requests write these messages, one each, in order, then the Answer again, as a
+        model writes a standalone question before the Answer to a follow-up. Not as structured output, each is written as
+        it is, whatever the request asks for, as when Ollama stops a model before its JSON is closed.
+        """
+        self.next_messages.extend((message, as_structured_output) for message in messages)
+
     def lacks(self, model: str) -> None:
         """
         Have Ollama not hold the model, as when it was never pulled, or, for a model the test says it has, as when it was
@@ -133,6 +148,10 @@ class FakeOllama:
         which a model that writes text has, or embedding, which an embedding model such as bge-m3 has alone.
         """
         self.listed[model] = capabilities
+
+    def fails_next(self, *failures: Failure) -> None:
+        """Fail the next requests, one failure each, in order, then answer again."""
+        self.next_failures.extend(failures)
 
     def keeps_failing(self, failure: Failure, *, on: str | None = None) -> None:
         """Fail every request from now on, or only those to the path given, such as /api/show."""
@@ -162,7 +181,7 @@ class FakeOllama:
         return self.transport.closed
 
     def _respond(self, request: httpx.Request) -> httpx.Response:
-        failure = self.failure if self.failing_path in {None, request.url.path} else None
+        failure = self._failure_for(request)
         if failure is Failure.DOWN:
             raise httpx.ConnectError("All connection attempts failed", request=request)
         route = (request.method, request.url.path)
@@ -178,6 +197,11 @@ class FakeOllama:
         if failure is Failure.SERVER_ERROR:
             return httpx.Response(500, json={"error": "llama runner process has terminated"})
         return answer[route](request)
+
+    def _failure_for(self, request: httpx.Request) -> Failure | None:
+        if self.next_failures:
+            return self.next_failures.popleft()
+        return self.failure if self.failing_path in {None, request.url.path} else None
 
     def _tags(self, request: httpx.Request) -> httpx.Response:
         """
@@ -200,11 +224,20 @@ class FakeOllama:
         model = body["model"]
         if model in self.lacking:
             return _not_found(model)
+        # The message the test chose for this request, in one piece, or else the Answer.
+        pieces, as_structured_output = self.pieces, True
+        if self.next_messages:
+            message, as_structured_output = self.next_messages.popleft()
+            pieces = (message,)
         # Ollama streams unless the request says not to.
         if body.get("stream", True):
-            return httpx.Response(200, headers={"Content-Type": "application/x-ndjson"}, stream=_Stream(self, model, request))
-        # Asked for a structured output, a model writes JSON that its schema allows.
-        content = json.dumps({"answer": self.answer}) if "format" in body else self.answer
+            stream = _Stream(self, model, pieces, request)
+            return httpx.Response(200, headers={"Content-Type": "application/x-ndjson"}, stream=stream)
+        message = "".join(pieces)
+        # Asked for a structured output, a model writes JSON that its schema allows: the message, in the property the
+        # schema requires, such as the Answer's answer.
+        asked_for_structured_output = "format" in body and as_structured_output
+        content = json.dumps({body["format"]["required"][0]: message}) if asked_for_structured_output else message
         return httpx.Response(200, json={**_reply(model, content), "done": True, "done_reason": "stop"})
 
 

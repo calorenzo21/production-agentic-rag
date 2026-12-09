@@ -5,8 +5,10 @@ from collections.abc import AsyncGenerator, Sequence
 from typing import Any
 
 import httpx
+from pydantic import ValidationError
 from src.config import Settings
 from src.exceptions import OllamaConnectionError, OllamaException, OllamaModelNotFound, OllamaTimeoutError
+from src.schemas.ollama import StandaloneQuestion
 from src.services.ollama.prompts import RAGPromptBuilder, ResponseParser
 
 logger = logging.getLogger(__name__)
@@ -269,6 +271,40 @@ class OllamaClient:
             raise
         except Exception as e:
             raise OllamaException(f"Error in streaming chat: {e}") from e
+
+    async def rewrite_as_standalone_question(self, question: str, history: Sequence[dict[str, str]], model: str) -> str:
+        """
+        Have a model rewrite a follow-up, with the Conversation's earlier questions and Answers, into a standalone question,
+        which the Search uses, as the follow-up's words, such as its pronouns, match nothing useful in the Index. Not in the
+        course, which answers each question on its own (README.md).
+
+        Args:
+            question: The follow-up, as written
+            history: The Conversation's earlier questions and Answers, as user and assistant messages
+            model: Model to use for the rewrite: the question's own
+
+        Returns:
+            The standalone question, without the blank space around it, so empty when the model writes none, or writes
+            JSON that holds none, as when Ollama stops it before its JSON is closed
+
+        Raises:
+            OllamaModelNotFound: Ollama does not have the model
+            OllamaException: Ollama does not answer, or fails
+        """
+        # As structured output, so that the model writes the question alone, without a preamble or quotes. At
+        # temperature 0, so that a follow-up gets the same standalone question each time, in the Answer's context.
+        response = await self.chat(
+            model=model,
+            messages=self.prompt_builder.create_standalone_question_messages(question, history),
+            format=StandaloneQuestion.model_json_schema(),
+            options={"temperature": 0, "num_ctx": self.num_ctx},
+        )
+        try:
+            rewrite = StandaloneQuestion.model_validate_json(response.get("message", {}).get("content", ""))
+        except ValidationError:
+            logger.warning("The rewrite of a follow-up holds no standalone question")
+            return ""
+        return rewrite.question.strip()
 
     async def generate_rag_answer(
         self,

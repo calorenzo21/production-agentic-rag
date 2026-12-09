@@ -53,7 +53,13 @@ class AskResponse(BaseModel):
     chunks_used: int = Field(..., description="Number of chunks used for generation")
     search_mode: str = Field(..., description="Search mode used: bm25 or hybrid")
     # Not in the course, which answers each question on its own (README.md).
-    search_query: str = Field(..., description="The question the Search used: the question as written")
+    search_query: str = Field(
+        ...,
+        description=(
+            "The question the Search used: for a follow-up, the standalone question its model rewrote it into, and for a "
+            "Conversation's first question, the question as written"
+        ),
+    )
     conversation_id: UUID = Field(..., description="The Conversation the Answer was saved in, new when the question gave none")
 
     model_config = ConfigDict(

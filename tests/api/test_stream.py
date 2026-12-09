@@ -283,11 +283,13 @@ async def test_the_no_chunk_answer_enters_the_history_of_the_next_question(
 ) -> None:
     await hold_and_index(database, paper("2411.00001", title="Attention in transformers"))
     [first] = events(await client.post(STREAM, json={"query": "photosynthesis", **BY_WORDS_ALONE}))
+    # Rewritten as it is written, so that its Search finds the Chunk.
+    ollama.writes_next("attention")
 
     await client.post(STREAM, json={"query": "attention", "conversation_id": first["conversation_id"], **BY_WORDS_ALONE})
 
-    # The first question's Answer was written by no model.
-    [chat] = ollama.chat_requests
+    # The first question's Answer was written by no model, so the follow-up's rewrite came first, then its Answer.
+    [_, chat] = ollama.chat_requests
     _, *history, _ = chat["messages"]
     assert history == [
         {"role": "user", "content": "photosynthesis"},
@@ -305,8 +307,65 @@ async def test_a_question_without_a_conversation_starts_one_whose_id_comes_in_th
     another, *_ = events(await client.post(STREAM, json={"query": "attention"}))
 
     assert follow_up["conversation_id"] == first["conversation_id"] != another["conversation_id"]
-    # The follow-up's Answer is written with the first question and its Answer, and the other Conversation's without them.
-    assert [len(chat["messages"]) for chat in ollama.chat_requests] == [2, 4, 2]
+    # The follow-up is rewritten, then its Answer written, with the first question and its Answer, and the other
+    # Conversation's Answer without them.
+    assert [len(chat["messages"]) for chat in ollama.chat_requests] == [2, 4, 4, 2]
+
+
+async def test_a_follow_up_is_searched_by_the_standalone_question_its_model_rewrites_it_into_which_the_first_event_carries(
+    client: AsyncClient, database: BaseDatabase, ollama: FakeOllama
+) -> None:
+    await hold_and_index(
+        database,
+        paper("2210.03629", title="ReAct: reasoning and acting in language models", abstract="Interleaved traces and actions."),
+        paper("2302.04761", title="Toolformer: language models teach themselves to use tools", abstract="Self-supervised calls."),
+    )
+    ollama.writes("ReAct [arXiv:2210.03629] and Toolformer [arXiv:2302.04761].")
+    first, *_ = events(await client.post(STREAM, json={"query": "Which language models use tools?", **BY_WORDS_ALONE}))
+    # The model rewrites the follow-up into a standalone question, before the Search and the Answer.
+    ollama.writes_next("What are the limitations of Toolformer?")
+
+    follow_up = {"query": "And what are the second one's limitations?", "conversation_id": first["conversation_id"]}
+    found, *_ = events(await client.post(STREAM, json={**follow_up, **BY_WORDS_ALONE}))
+
+    # The Paper it names, which the follow-up as written matches none of the words of.
+    assert (found["search_query"], [source["arxiv_id"] for source in found["sources"]]) == (
+        "What are the limitations of Toolformer?",
+        ["2302.04761"],
+    )
+
+
+@pytest.mark.parametrize("failure", list(OllamaFailure), ids=lambda failure: failure.value)
+async def test_a_follow_up_answers_503_without_the_exceptions_text_before_the_stream_opens_when_its_rewrite_fails_in_ollama(
+    failure: OllamaFailure, client: AsyncClient, database: BaseDatabase, ollama: FakeOllama
+) -> None:
+    await hold_and_index(database, paper("2411.00001", title="Attention in transformers"))
+    first, *_ = events(await client.post(STREAM, json={"query": "What is attention?"}))
+    # Ollama fails the rewrite alone, and would write the Answer.
+    ollama.fails_next(failure)
+
+    response = await client.post(STREAM, json={"query": "What does it cost?", "conversation_id": first["conversation_id"]})
+
+    assert (response.status_code, response.json()) == (503, LLM_UNAVAILABLE)
+
+
+async def test_a_follow_up_answers_422_naming_a_model_ollama_does_not_have_from_its_rewrite_before_the_stream_opens(
+    client: AsyncClient, database: BaseDatabase, ollama: FakeOllama
+) -> None:
+    await hold_and_index(database, paper("2411.00001", title="Attention in transformers"))
+    first, *_ = events(await client.post(STREAM, json={"query": "What is attention?"}))
+    ollama.lacks("llama3.2:3b")
+
+    follow_up = {"query": "What does it cost?", "conversation_id": first["conversation_id"], "model": "llama3.2:3b"}
+    response = await client.post(STREAM, json=follow_up)
+
+    # The rewrite, the first request for the model, was the last: the model was not asked for an Answer.
+    [_, rewrite] = ollama.chat_requests
+    assert (response.status_code, response.json(), rewrite["model"]) == (
+        422,
+        {"detail": "Ollama does not have the model 'llama3.2:3b'"},
+        "llama3.2:3b",
+    )
 
 
 async def test_a_question_in_a_conversation_that_does_not_exist_answers_404_before_the_stream_opens_without_an_answer(
