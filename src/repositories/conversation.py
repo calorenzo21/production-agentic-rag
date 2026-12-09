@@ -23,20 +23,15 @@ class ConversationRepository:
         latest_first = select(Answer).where(Answer.conversation_id == conversation_id).order_by(Answer.id.desc()).limit(count)
         return list(reversed(self.session.scalars(latest_first).all()))
 
-    def save_answer(self, answer: Answer, conversation_id: UUID | None) -> UUID:
+    def save_answer(self, answer: Answer, conversation_id: UUID, *, starts_conversation: bool) -> None:
         """
-        Save the Answer in the Conversation, or with no Conversation, in a new one, which exists from then on, as it is
-        saved with its first Answer, in one transaction.
-
-        :returns: The id of the Conversation the Answer was saved in
+        Save the Answer in the Conversation of that id. An Answer that starts its Conversation is saved with it, in one
+        transaction, so the Conversation exists from then on, under the id given.
         """
-        if conversation_id is None:
-            conversation = Conversation()
-            self.session.add(conversation)
-            # Which gives the new Conversation its id.
+        if starts_conversation:
+            self.session.add(Conversation(id=conversation_id))
+            # Before the Answer, which refers to it.
             self.session.flush()
-            conversation_id = conversation.id
         answer.conversation_id = conversation_id
         self.session.add(answer)
         self.session.commit()
-        return conversation_id

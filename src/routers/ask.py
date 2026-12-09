@@ -3,7 +3,7 @@ import json
 import logging
 from collections.abc import AsyncGenerator
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse
@@ -108,10 +108,40 @@ async def _history(database: BaseDatabase, conversation_id: UUID | None, count: 
     return await asyncio.to_thread(read)
 
 
-def _save_answer(database: BaseDatabase, answer: Answer, conversation_id: UUID | None) -> UUID:
-    """Save the Answer in the Conversation, or in a new one, and return the Conversation's id."""
-    with database.get_session() as session:
-        return ConversationRepository(session).save_answer(answer, conversation_id)
+async def _save_answer(
+    database: BaseDatabase,
+    request: AskRequest,
+    conversation_id: UUID,
+    *,
+    text: str,
+    sources: list[Source],
+    search_mode: str,
+    search_query: str,
+) -> None:
+    """
+    Save the Answer to the question, with what it was written with, in the Conversation the question continues, or, when
+    it gave none, in a new one of that id, which is saved with it.
+    """
+    answer = Answer(
+        question=request.query,
+        search_query=search_query,
+        text=text,
+        sources=[source.model_dump() for source in sources],
+        model=request.model,
+        top_k=request.top_k,
+        use_hybrid=request.use_hybrid,
+        categories=request.categories,
+        search_mode=search_mode,
+    )
+    starts_conversation = request.conversation_id is None
+
+    def save() -> None:
+        with database.get_session() as session:
+            ConversationRepository(session).save_answer(answer, conversation_id, starts_conversation=starts_conversation)
+
+    # In a worker thread, as the Search is, so that while it waits for PostgreSQL, the worker's other requests do not wait
+    # with it (README.md).
+    await asyncio.to_thread(save)
 
 
 @ask_router.post("/ask", response_model=AskResponse)
@@ -157,22 +187,13 @@ async def ask_question(
 
         # The question as written, until a follow-up is rewritten into a standalone question.
         search_query = request.query
+        # The Conversation the question continues, or a new one, which exists once its first Answer is saved.
+        conversation_id = request.conversation_id or uuid4()
         # Once complete, the no-Chunk Answer too, as it is what the researcher sees. A failure before leaves the
         # Conversation as it was, and a failed first question leaves none (README.md).
-        answer = Answer(
-            question=request.query,
-            search_query=search_query,
-            text=text,
-            sources=[source.model_dump() for source in sources],
-            model=request.model,
-            top_k=request.top_k,
-            use_hybrid=request.use_hybrid,
-            categories=request.categories,
-            search_mode=search_mode,
+        await _save_answer(
+            database, request, conversation_id, text=text, sources=sources, search_mode=search_mode, search_query=search_query
         )
-        # In a worker thread, as the Search is, so that while it waits for PostgreSQL, the worker's other requests do not
-        # wait with it (README.md).
-        conversation_id = await asyncio.to_thread(_save_answer, database, answer, request.conversation_id)
 
         # Prepare response using pre-built sources
         response = AskResponse(
@@ -211,25 +232,57 @@ async def ask_question_stream(
     opensearch_client: OpenSearchDep,
     embeddings_service: EmbeddingsDep,
     ollama_client: OllamaDep,
+    database: DatabaseDep,
+    settings: SettingsDep,
 ) -> StreamingResponse:
     """Streaming RAG endpoint - returns answer as it's generated."""
     # Unlike the course's, the Search and the wait for Ollama's first piece of text happen before the stream opens, so
     # that a failure of either answers with an HTTP status, where the course's answers 200 and tells of it in an event.
     # And it checks neither OpenSearch's health nor Ollama's inside the stream (README.md).
     try:
+        # As /ask's, the question belongs to a Conversation, whose earlier questions and Answers the Answer is written
+        # with, read before the Search, so that a Conversation that does not exist costs none (README.md).
+        history = await _history(database, request.conversation_id, settings.ollama_history_answers)
+
         # Get chunks and sources using shared function
         chunks, sources, search_mode = await _prepare_chunks_and_sources(request, opensearch_client, embeddings_service)
 
+        # The question as written, until a follow-up is rewritten into a standalone question.
+        search_query = request.query
+        # The Conversation the question continues, or a new one, whose id the first event carries, though it exists only
+        # once its first Answer is saved.
+        conversation_id = request.conversation_id or uuid4()
+
         if not chunks:
             logger.warning(f"No chunks found for query: {request.query}")
-            return _event_stream(_one_event({"answer": "No relevant information found.", "sources": [], "done": True}))
+            text = "No relevant information found."
+            # Saved too, as it is what the researcher sees, before its one event, which is the final one (README.md).
+            await _save_answer(
+                database, request, conversation_id, text=text, sources=sources, search_mode=search_mode, search_query=search_query
+            )
+            return _event_stream(
+                _one_event(
+                    {
+                        "answer": text,
+                        "sources": [],
+                        "done": True,
+                        # Not in the course, which answers each question on its own (README.md).
+                        "search_query": search_query,
+                        "conversation_id": str(conversation_id),
+                    }
+                )
+            )
 
         logger.info(f"Retrieved {len(chunks)} chunks, streaming answer with {request.model}")
 
         # The Answer's pieces of text, as the model writes them
-        pieces = ollama_client.generate_rag_answer_stream(query=request.query, chunks=chunks, model=request.model)
+        pieces = ollama_client.generate_rag_answer_stream(
+            query=request.query, chunks=chunks, model=request.model, history=history
+        )
         first_piece = await anext(pieces, None)
 
+    except ConversationNotFound as e:
+        raise HTTPException(status_code=404, detail="Conversation not found") from e
     except OpenSearchException as e:
         logger.error(f"Search error in stream endpoint: {e}")
         raise HTTPException(status_code=503, detail="Search service is currently unavailable") from e
@@ -248,7 +301,14 @@ async def ask_question_stream(
         try:
             # Send metadata first
             yield _event(
-                {"sources": [source.model_dump() for source in sources], "chunks_used": len(chunks), "search_mode": search_mode}
+                {
+                    "sources": [source.model_dump() for source in sources],
+                    "chunks_used": len(chunks),
+                    "search_mode": search_mode,
+                    # Not in the course, which answers each question on its own (README.md).
+                    "search_query": search_query,
+                    "conversation_id": str(conversation_id),
+                }
             )
 
             # Stream the answer, from its first piece of text, which came before the stream opened
@@ -259,6 +319,19 @@ async def ask_question_stream(
             async for piece in pieces:
                 full_response += piece
                 yield _event({"chunk": piece})
+
+            # Once complete, and before the final event, so that an Answer the researcher sees as done is in its
+            # Conversation. A failure before, or the researcher disconnecting before the Answer is complete, saves
+            # nothing. A disconnection once the save has begun does not stop it, as it runs in a worker thread (README.md).
+            await _save_answer(
+                database,
+                request,
+                conversation_id,
+                text=full_response,
+                sources=sources,
+                search_mode=search_mode,
+                search_query=search_query,
+            )
 
             yield _event({"answer": full_response, "done": True})
 

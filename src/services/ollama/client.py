@@ -323,7 +323,11 @@ class OllamaClient:
             raise OllamaException(f"Failed to generate RAG answer: {e}") from e
 
     async def generate_rag_answer_stream(
-        self, query: str, chunks: list[dict[str, Any]], model: str = "llama3.2"
+        self,
+        query: str,
+        chunks: list[dict[str, Any]],
+        model: str = "llama3.2",
+        history: Sequence[dict[str, str]] = (),
     ) -> AsyncGenerator[str, None]:
         """
         Generate a streaming RAG answer using retrieved chunks.
@@ -332,6 +336,8 @@ class OllamaClient:
             query: User's question
             chunks: Retrieved document chunks with metadata
             model: Model to use for generation
+            history: The Conversation's earlier questions and Answers, as user and assistant messages, which the course
+                does not have, as it answers each question on its own (README.md)
 
         Yields:
             The answer's pieces of text, as the model writes them, where the course's yields Ollama's JSON chunks, so that
@@ -344,7 +350,7 @@ class OllamaClient:
         # Free text, unlike /ask's structured output, as in the course, with the same options as /ask. Its failures come as
         # they are, where the course's wraps them in another, so that a model Ollama does not have is told apart
         # (README.md).
-        messages = self.prompt_builder.create_rag_messages(query, chunks)
+        messages = self.prompt_builder.create_rag_messages(query, chunks, history)
 
         async for chunk in self.chat_stream(
             model=model,
