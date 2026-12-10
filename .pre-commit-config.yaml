@@ -13,3 +13,16 @@ repos:
         language: system
         pass_filenames: false
         types: [python]
+      # The interface's tools run in frontend/, on all of it, as pre-commit has stashed what is not staged.
+      - id: eslint
+        name: eslint
+        entry: pnpm --dir frontend exec eslint --fix
+        language: system
+        pass_filenames: false
+        files: ^frontend/
+      - id: prettier
+        name: prettier
+        entry: pnpm --dir frontend exec prettier --write .
+        language: system
+        pass_filenames: false
+        files: ^frontend/

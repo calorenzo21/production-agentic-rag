@@ -1,0 +1,64 @@
+import type { SVGProps } from "react";
+
+/** Line icons, 24 units square, stroked in the text's colour. */
+function Icon({ children, ...props }: SVGProps<SVGSVGElement>) {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.5}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden
+      {...props}
+    >
+      {children}
+    </svg>
+  );
+}
+
+export function PlusIcon(props: SVGProps<SVGSVGElement>) {
+  return (
+    <Icon {...props}>
+      <path d="M6 12h12M12 18V6" />
+    </Icon>
+  );
+}
+
+export function SendIcon(props: SVGProps<SVGSVGElement>) {
+  return (
+    <Icon {...props}>
+      <path d="m7.4 6.32 8.49-2.83c3.81-1.27 5.88.81 4.62 4.62l-2.83 8.49c-1.9 5.71-5.02 5.71-6.92 0l-.84-2.52-2.52-.84c-5.71-1.9-5.71-5.01 0-6.92Z" />
+      <path d="m10.11 13.65 3.58-3.59" />
+    </Icon>
+  );
+}
+
+export function ChevronDownIcon(props: SVGProps<SVGSVGElement>) {
+  return (
+    <Icon {...props}>
+      <path d="m19.92 8.95-6.52 6.52c-.77.77-2.03.77-2.8 0L4.08 8.95" />
+    </Icon>
+  );
+}
+
+export function ModelIcon(props: SVGProps<SVGSVGElement>) {
+  return (
+    <Icon {...props}>
+      <rect x="5" y="5" width="14" height="14" rx="3.5" />
+      <rect x="9.25" y="9.25" width="5.5" height="5.5" rx="1.25" />
+      <path d="M9 2v3M15 2v3M9 19v3M15 19v3M2 9h3M2 15h3M19 9h3M19 15h3" />
+    </Icon>
+  );
+}
+
+export function ConversationIcon(props: SVGProps<SVGSVGElement>) {
+  return (
+    <Icon {...props}>
+      <path d="M20.37 12.98A8.5 8.5 0 1 0 5.04 16.38L3.5 20.5l3.62-2.04a8.5 8.5 0 0 0 6.36 1.41" />
+      <circle cx="17" cy="16.6" r="2.9" />
+      <path d="m19.2 18.8 1.8 1.8" />
+    </Icon>
+  );
+}
