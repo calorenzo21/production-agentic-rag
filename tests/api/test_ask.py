@@ -9,9 +9,7 @@ import uuid
 
 import pytest
 from httpx import AsyncClient
-from sqlalchemy import func, select
 from src.db.interfaces.base import BaseDatabase
-from src.models.conversation import Conversation
 
 from tests.api.hanging_opensearch import HangingOpenSearch
 from tests.fake_jina import Failure as JinaFailure
@@ -22,6 +20,7 @@ from tests.papers import content, hold_and_index, paper, words
 
 ASK = "/api/v1/ask"
 STREAM = "/api/v1/stream"
+CONVERSATIONS = "/api/v1/conversations"
 # A request that reaches neither OpenSearch nor Ollama.
 PAPERS = "/api/v1/papers/"
 # A question asked by words alone, so that the Chunks it matches come back in the order of their BM25 scores.
@@ -325,11 +324,9 @@ async def test_a_failed_first_question_leaves_no_conversation(
 
     failed = await client.post(ASK, json={"query": "What is attention?"})
 
-    # Its response holds no conversation_id to continue, and no endpoint lists the Conversations yet, so PostgreSQL is
-    # asked for them.
-    with database.get_session() as session:
-        conversations = session.scalar(select(func.count()).select_from(Conversation))
-    assert (failed.status_code, conversations) == (503, 0)
+    # Its response holds no conversation_id to continue, so the list is asked for them.
+    listed = (await client.get(CONVERSATIONS)).json()
+    assert (failed.status_code, listed["total"]) == (503, 0)
 
 
 async def test_the_no_chunk_answer_enters_the_history_of_the_next_question(

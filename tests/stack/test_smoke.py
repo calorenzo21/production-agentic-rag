@@ -9,6 +9,7 @@ import re
 import ssl
 import subprocess
 import tomllib
+from collections.abc import Iterator
 from pathlib import Path
 
 import httpx
@@ -118,16 +119,39 @@ def ask(question: dict[str, str]) -> httpx.Response:
     return httpx.post("http://localhost:8000/api/v1/ask", json=question, timeout=300)
 
 
+CONVERSATIONS = "http://localhost:8000/api/v1/conversations"
+
+
 @pytest.fixture(scope="module")
-def real_answer() -> dict:
+def conversations_started() -> Iterator[set[str]]:
+    """
+    The ids of the Conversations the checks start, which the API deletes once they are done, whether or not they pass, so
+    that the smoke leaves none of them in rag_db, which it checks.
+    """
+    started: set[str] = set()
+    yield started
+    # For each, what deleting it answers, then what opening it answers.
+    statuses: dict[str, tuple[int, int]] = {}
+    for conversation_id in started:
+        conversation = f"{CONVERSATIONS}/{conversation_id}"
+        deleted = httpx.delete(conversation, timeout=10)
+        statuses[conversation_id] = (deleted.status_code, httpx.get(conversation, timeout=10).status_code)
+    # Each deleted, then gone.
+    assert statuses == dict.fromkeys(started, (204, 404))
+
+
+@pytest.fixture(scope="module")
+def real_answer(conversations_started: set[str]) -> dict:
     """
     A real question's Answer, from the native Ollama, with OLLAMA_MODEL, which may load the model first. Its Conversation
-    stays in rag_db, as the API cannot delete one yet.
+    is deleted once the checks are done.
     """
     response = ask({"query": "What can language models do?"})
 
     assert response.status_code == 200, response.text
-    return response.json()
+    answer: dict = response.json()
+    conversations_started.add(answer["conversation_id"])
+    return answer
 
 
 def test_a_real_question_gets_an_answer_from_native_ollama_with_ollama_model_and_papers_rag_db_holds_as_sources(
@@ -158,7 +182,7 @@ def stream(question: dict[str, str]) -> list[dict]:
 
 
 def test_a_follow_up_in_the_real_questions_conversation_gets_an_answer_and_a_search_query_of_its_own(
-    real_answer: dict,
+    real_answer: dict, conversations_started: set[str]
 ) -> None:
     question = "What are their limitations?"
 
@@ -167,6 +191,8 @@ def test_a_follow_up_in_the_real_questions_conversation_gets_an_answer_and_a_sea
     sent = stream({"query": question, "conversation_id": real_answer["conversation_id"]})
 
     first, last = sent[0], sent[-1]
+    # Deleted too, should the follow-up have started a Conversation of its own.
+    conversations_started.add(first["conversation_id"])
     assert first["conversation_id"] == real_answer["conversation_id"]
     assert (last.get("done"), bool(last.get("answer"))) == (True, True), last
     # The standalone question the model rewrote it into, as its words name nothing to search for.

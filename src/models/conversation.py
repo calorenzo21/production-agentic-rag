@@ -4,7 +4,7 @@ from typing import Any
 
 from sqlalchemy import JSON, Boolean, DateTime, ForeignKey, Integer, String, Text, func
 from sqlalchemy.dialects.postgresql import UUID
-from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy.orm import Mapped, mapped_column, relationship
 from src.models.base import Base
 
 
@@ -18,6 +18,8 @@ class Conversation(Base):
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     # When its first Answer was saved, in the same transaction, so at the same time as the Answer.
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    # In the order they were saved. PostgreSQL deletes them with it, so SQLAlchemy need not load them to.
+    answers: Mapped[list["Answer"]] = relationship(order_by="Answer.id", passive_deletes=True)
 
 
 class Answer(Base):
