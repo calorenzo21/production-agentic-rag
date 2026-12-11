@@ -2,8 +2,11 @@ import type { Element, ElementContent, Root } from "hast";
 import Markdown, { type Options } from "react-markdown";
 import type { Source } from "@/lib/api";
 
-/** An [arXiv:id], as the model is asked to cite a Paper. */
-const arxivId = /\[arXiv:([^\]\s]+)\]/g;
+/**
+ * An [arXiv:id], as the model is asked to cite a Paper, or an [i. arXiv:id], as the prompt numbers the Chunks, which the
+ * model often copies instead.
+ */
+const arxivId = /\[(?:\d+\. )?arXiv:([^\]\s]+)\]/g;
 
 /**
  * An Answer's text, rendered as Markdown, with each [arXiv:id] of its Sources linked to its PDF. Raw HTML in it is shown

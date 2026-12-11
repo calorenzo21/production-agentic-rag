@@ -213,6 +213,32 @@ test("an [arXiv:id] among the Sources links to its PDF, and one that is not stay
   expect(answer).toHaveTextContent("as later work agrees [arXiv:2401.00001].");
 });
 
+test("an [arXiv:id] numbered as the prompt numbers the Chunks links to its PDF too", async () => {
+  const stream = new FakeStream();
+  fakeApi({ stream });
+  const user = userEvent.setup();
+  render(<Page />);
+
+  await ask(user, "What are transformers?");
+  stream.answer(
+    "Attention replaces recurrence [1. arXiv:1706.03762], as later work agrees [2. arXiv:2401.00001].",
+    [attention],
+  );
+
+  const answer = await theAnswer();
+  expect(
+    await within(answer).findByRole("link", {
+      name: "[1. arXiv:1706.03762]",
+    }),
+  ).toHaveAttribute("href", "https://arxiv.org/pdf/1706.03762v7");
+  expect(
+    within(answer).queryByRole("link", { name: "[2. arXiv:2401.00001]" }),
+  ).toBeNull();
+  expect(answer).toHaveTextContent(
+    "as later work agrees [2. arXiv:2401.00001].",
+  );
+});
+
 test("an [arXiv:id] within a link the Answer holds is left in that link", async () => {
   const stream = new FakeStream();
   fakeApi({ stream });
