@@ -1,0 +1,48 @@
+@import "tailwindcss";
+
+@theme inline {
+  --font-sans: var(--font-jakarta), ui-sans-serif, system-ui, sans-serif;
+}
+
+@theme {
+  --color-canvas: #010201;
+  --color-bubble: #18211d;
+  --color-ember: #58e07c;
+  --color-sprout: #c6ec58;
+  --color-spring: #3dd5a4;
+}
+
+/* A pane of dark glass with a 1px edge that catches the light at its top left. */
+@utility glass {
+  position: relative;
+  isolation: isolate;
+  background: linear-gradient(
+    165deg,
+    rgb(255 255 255 / 0.045),
+    rgb(255 255 255 / 0.012) 45%,
+    rgb(0 0 0 / 0.25)
+  );
+  backdrop-filter: blur(28px) saturate(140%);
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 0.05),
+    0 30px 80px -40px rgb(0 0 0 / 0.9);
+
+  &::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    padding: 1px;
+    border-radius: inherit;
+    background: linear-gradient(
+      155deg,
+      rgb(205 238 175 / 0.4),
+      rgb(255 255 255 / 0.09) 30%,
+      rgb(255 255 255 / 0.06) 70%,
+      rgb(205 238 175 / 0.16)
+    );
+    mask:
+      linear-gradient(#000 0 0) content-box exclude,
+      linear-gradient(#000 0 0);
+    pointer-events: none;
+  }
+}

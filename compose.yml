@@ -32,6 +32,7 @@ x-app-environment: &app-environment
   OLLAMA_MODEL: ${OLLAMA_MODEL:-llama3.2:1b}
   OLLAMA_TIMEOUT: ${OLLAMA_TIMEOUT:-300}
   OLLAMA_NUM_CTX: ${OLLAMA_NUM_CTX:-16384}
+  OLLAMA_HISTORY_ANSWERS: ${OLLAMA_HISTORY_ANSWERS:-10}
 
 services:
   # Applies Alembic migrations, then exits. The API and Airflow wait for it.

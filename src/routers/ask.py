@@ -3,13 +3,18 @@ import json
 import logging
 from collections.abc import AsyncGenerator
 from typing import Any
+from uuid import UUID, uuid4
 
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse
-from src.dependencies import EmbeddingsDep, OllamaDep, OpenSearchDep
-from src.exceptions import OllamaException, OllamaModelNotFound, OpenSearchException
+from src.db.interfaces.base import BaseDatabase
+from src.dependencies import DatabaseDep, EmbeddingsDep, OllamaDep, OpenSearchDep, SettingsDep
+from src.exceptions import ConversationNotFound, OllamaException, OllamaModelNotFound, OpenSearchException
+from src.models.conversation import Answer
+from src.repositories.conversation import ConversationRepository
 from src.schemas.api.ask import AskRequest, AskResponse, Source
 from src.services.embeddings.jina_client import JinaEmbeddingsClient
+from src.services.ollama.client import OllamaClient
 from src.services.opensearch.client import OpenSearchClient
 
 logger = logging.getLogger(__name__)
@@ -21,17 +26,21 @@ stream_router = APIRouter(tags=["stream"])
 
 async def _prepare_chunks_and_sources(
     request: AskRequest,
+    search_query: str,
     opensearch_client: OpenSearchClient,
     embeddings_service: JinaEmbeddingsClient,
 ) -> tuple[list[dict[str, Any]], list[Source], str]:
-    """Shared function to prepare chunks and sources for RAG."""
+    """
+    Shared function to prepare chunks and sources for RAG, from a Search for search_query, where the course's searches for
+    the question as written (README.md).
+    """
     # Generate query embedding for hybrid search if enabled
     query_embedding = None
     search_mode = "bm25"
 
     if request.use_hybrid:
         try:
-            query_embedding = await embeddings_service.embed_query(request.query)
+            query_embedding = await embeddings_service.embed_query(search_query)
             search_mode = "hybrid"
             logger.info("Generated query embedding for hybrid search")
         except Exception as e:
@@ -40,13 +49,13 @@ async def _prepare_chunks_and_sources(
             search_mode = "bm25"
 
     # Retrieve top-k chunks
-    logger.info(f"Retrieving top {request.top_k} chunks for query: '{request.query}'")
+    logger.info(f"Retrieving top {request.top_k} chunks for query: '{search_query}'")
 
     # Unlike the course's, in a worker thread, so that while the Search waits for OpenSearch, the worker's other requests
     # do not wait with it (README.md). Like the course's, it returns every Chunk that matches, several of a Paper too.
     search_results = await asyncio.to_thread(
         opensearch_client.search_unified,
-        query=request.query,
+        query=search_query,
         query_embedding=query_embedding,
         size=request.top_k,
         from_=0,
@@ -79,12 +88,91 @@ async def _prepare_chunks_and_sources(
     return chunks, list(sources.values()), search_mode
 
 
+async def _history(database: BaseDatabase, conversation_id: UUID | None, count: int) -> list[dict[str, str]]:
+    """
+    The Conversation's latest Answers, at most count, each as its question, as written, then its text, as user and
+    assistant messages, in the order they were saved. No messages for a question that starts a Conversation.
+
+    Raises:
+        ConversationNotFound: PostgreSQL holds no Conversation of that id
+    """
+    if conversation_id is None:
+        return []
+
+    def read() -> list[dict[str, str]]:
+        with database.get_session() as session:
+            latest = ConversationRepository(session).latest_answers(conversation_id, count)
+            return [
+                message
+                for answer in latest
+                for message in ({"role": "user", "content": answer.question}, {"role": "assistant", "content": answer.text})
+            ]
+
+    # In a worker thread, as the Search is, so that while it waits for PostgreSQL, the worker's other requests do not wait
+    # with it (README.md).
+    return await asyncio.to_thread(read)
+
+
+async def _search_query(ollama_client: OllamaClient, request: AskRequest, history: list[dict[str, str]]) -> str:
+    """
+    The question the Search uses: for a follow-up, the standalone question that the question's model rewrites it into,
+    with the history, as its words, such as its pronouns, match nothing useful in the Index, or the question as written
+    when the rewrite comes back empty. A Conversation's first question is searched as written. Not in the course, which
+    answers each question on its own (README.md).
+
+    Raises:
+        OllamaModelNotFound: Ollama does not have the question's model
+        OllamaException: Ollama does not answer, or fails
+    """
+    if not history:
+        return request.query
+    return await ollama_client.rewrite_as_standalone_question(request.query, history, request.model) or request.query
+
+
+async def _save_answer(
+    database: BaseDatabase,
+    request: AskRequest,
+    conversation_id: UUID,
+    *,
+    text: str,
+    sources: list[Source],
+    search_mode: str,
+    search_query: str,
+) -> None:
+    """
+    Save the Answer to the question, with what it was written with, in the Conversation the question continues, or, when
+    it gave none, in a new one of that id, which is saved with it.
+    """
+    answer = Answer(
+        question=request.query,
+        search_query=search_query,
+        text=text,
+        sources=[source.model_dump() for source in sources],
+        model=request.model,
+        top_k=request.top_k,
+        use_hybrid=request.use_hybrid,
+        categories=request.categories,
+        search_mode=search_mode,
+    )
+    starts_conversation = request.conversation_id is None
+
+    def save() -> None:
+        with database.get_session() as session:
+            ConversationRepository(session).save_answer(answer, conversation_id, starts_conversation=starts_conversation)
+
+    # In a worker thread, as the Search is, so that while it waits for PostgreSQL, the worker's other requests do not wait
+    # with it (README.md).
+    await asyncio.to_thread(save)
+
+
 @ask_router.post("/ask", response_model=AskResponse)
 async def ask_question(
     request: AskRequest,
     opensearch_client: OpenSearchDep,
     embeddings_service: EmbeddingsDep,
     ollama_client: OllamaDep,
+    database: DatabaseDep,
+    settings: SettingsDep,
 ) -> AskResponse:
     """
     RAG endpoint for question answering.
@@ -96,38 +184,53 @@ async def ask_question(
     # Unlike the course's, it checks neither OpenSearch's health nor Ollama's before each question: a failure of either
     # tells instead. And no response holds the exception's text, which the course's 500 does (README.md).
     try:
+        # Unlike the course's, which answers each question on its own, the question belongs to a Conversation, whose
+        # earlier questions and Answers the Answer is written with, read before the Search, so that a Conversation that
+        # does not exist costs none (README.md).
+        history = await _history(database, request.conversation_id, settings.ollama_history_answers)
+        # A follow-up is searched by the standalone question its model rewrites it into, with that history (README.md).
+        search_query = await _search_query(ollama_client, request, history)
+
         # Prepare chunks and sources using shared function
-        chunks, sources, search_mode = await _prepare_chunks_and_sources(request, opensearch_client, embeddings_service)
+        chunks, sources, search_mode = await _prepare_chunks_and_sources(
+            request, search_query, opensearch_client, embeddings_service
+        )
 
-        if not chunks:
-            logger.warning(f"No chunks found for query: {request.query}")
-            return AskResponse(
-                query=request.query,
-                answer="I couldn't find any relevant information in the papers to answer your question.",
-                sources=[],
-                chunks_used=0,
-                search_mode=search_mode,
+        if chunks:
+            logger.info(f"Retrieved {len(chunks)} chunks, generating answer with {request.model}")
+
+            # Generate answer using LLM, as free text, where the course's keeps the answer of its structured output (README.md)
+            text = await ollama_client.generate_rag_answer(
+                query=request.query, chunks=chunks, model=request.model, history=history
             )
+        else:
+            logger.warning(f"No chunks found for query: {search_query}")
+            text = "I couldn't find any relevant information in the papers to answer your question."
 
-        logger.info(f"Retrieved {len(chunks)} chunks, generating answer with {request.model}")
-
-        # Generate answer using LLM
-        rag_response = await ollama_client.generate_rag_answer(query=request.query, chunks=chunks, model=request.model)
-
-        logger.debug(f"RAG response: {rag_response}")
+        # The Conversation the question continues, or a new one, which exists once its first Answer is saved.
+        conversation_id = request.conversation_id or uuid4()
+        # Once complete, the no-Chunk Answer too, as it is what the researcher sees. A failure before leaves the
+        # Conversation as it was, and a failed first question leaves none (README.md).
+        await _save_answer(
+            database, request, conversation_id, text=text, sources=sources, search_mode=search_mode, search_query=search_query
+        )
 
         # Prepare response using pre-built sources
         response = AskResponse(
             query=request.query,
-            answer=rag_response.get("answer", "Unable to generate answer"),
+            answer=text,
             sources=sources,  # Use sources from search results
             chunks_used=len(chunks),
             search_mode=search_mode,
+            search_query=search_query,
+            conversation_id=conversation_id,
         )
 
         logger.info(f"Successfully generated answer for query: '{request.query}'")
         return response
 
+    except ConversationNotFound as e:
+        raise HTTPException(status_code=404, detail="Conversation not found") from e
     except OpenSearchException as e:
         logger.error(f"Search error in ask endpoint: {e}")
         raise HTTPException(status_code=503, detail="Search service is currently unavailable") from e
@@ -149,25 +252,60 @@ async def ask_question_stream(
     opensearch_client: OpenSearchDep,
     embeddings_service: EmbeddingsDep,
     ollama_client: OllamaDep,
+    database: DatabaseDep,
+    settings: SettingsDep,
 ) -> StreamingResponse:
     """Streaming RAG endpoint - returns answer as it's generated."""
-    # Unlike the course's, the Search and the wait for Ollama's first piece of text happen before the stream opens, so
-    # that a failure of either answers with an HTTP status, where the course's answers 200 and tells of it in an event.
+    # Unlike the course's, the Search and the wait for Ollama's first piece of text happen before the stream opens, as
+    # does a follow-up's rewrite, so that a failure of any answers with an HTTP status, where the course's answers 200 and
+    # tells of it in an event.
     # And it checks neither OpenSearch's health nor Ollama's inside the stream (README.md).
     try:
+        # As /ask's, the question belongs to a Conversation, whose earlier questions and Answers the Answer is written
+        # with, read before the Search, so that a Conversation that does not exist costs none (README.md).
+        history = await _history(database, request.conversation_id, settings.ollama_history_answers)
+        # As /ask's, a follow-up is searched by the standalone question its model rewrites it into (README.md).
+        search_query = await _search_query(ollama_client, request, history)
+
         # Get chunks and sources using shared function
-        chunks, sources, search_mode = await _prepare_chunks_and_sources(request, opensearch_client, embeddings_service)
+        chunks, sources, search_mode = await _prepare_chunks_and_sources(
+            request, search_query, opensearch_client, embeddings_service
+        )
+
+        # The Conversation the question continues, or a new one, whose id the first event carries, though it exists only
+        # once its first Answer is saved.
+        conversation_id = request.conversation_id or uuid4()
 
         if not chunks:
-            logger.warning(f"No chunks found for query: {request.query}")
-            return _event_stream(_one_event({"answer": "No relevant information found.", "sources": [], "done": True}))
+            logger.warning(f"No chunks found for query: {search_query}")
+            text = "No relevant information found."
+            # Saved too, as it is what the researcher sees, before its one event, which is the final one (README.md).
+            await _save_answer(
+                database, request, conversation_id, text=text, sources=sources, search_mode=search_mode, search_query=search_query
+            )
+            return _event_stream(
+                _one_event(
+                    {
+                        "answer": text,
+                        "sources": [],
+                        "done": True,
+                        # Not in the course, which answers each question on its own (README.md).
+                        "search_query": search_query,
+                        "conversation_id": str(conversation_id),
+                    }
+                )
+            )
 
         logger.info(f"Retrieved {len(chunks)} chunks, streaming answer with {request.model}")
 
         # The Answer's pieces of text, as the model writes them
-        pieces = ollama_client.generate_rag_answer_stream(query=request.query, chunks=chunks, model=request.model)
+        pieces = ollama_client.generate_rag_answer_stream(
+            query=request.query, chunks=chunks, model=request.model, history=history
+        )
         first_piece = await anext(pieces, None)
 
+    except ConversationNotFound as e:
+        raise HTTPException(status_code=404, detail="Conversation not found") from e
     except OpenSearchException as e:
         logger.error(f"Search error in stream endpoint: {e}")
         raise HTTPException(status_code=503, detail="Search service is currently unavailable") from e
@@ -186,7 +324,14 @@ async def ask_question_stream(
         try:
             # Send metadata first
             yield _event(
-                {"sources": [source.model_dump() for source in sources], "chunks_used": len(chunks), "search_mode": search_mode}
+                {
+                    "sources": [source.model_dump() for source in sources],
+                    "chunks_used": len(chunks),
+                    "search_mode": search_mode,
+                    # Not in the course, which answers each question on its own (README.md).
+                    "search_query": search_query,
+                    "conversation_id": str(conversation_id),
+                }
             )
 
             # Stream the answer, from its first piece of text, which came before the stream opened
@@ -197,6 +342,19 @@ async def ask_question_stream(
             async for piece in pieces:
                 full_response += piece
                 yield _event({"chunk": piece})
+
+            # Once complete, and before the final event, so that an Answer the researcher sees as done is in its
+            # Conversation. A failure before, or the researcher disconnecting before the Answer is complete, saves
+            # nothing. A disconnection once the save has begun does not stop it, as it runs in a worker thread (README.md).
+            await _save_answer(
+                database,
+                request,
+                conversation_id,
+                text=full_response,
+                sources=sources,
+                search_mode=search_mode,
+                search_query=search_query,
+            )
 
             yield _event({"answer": full_response, "done": True})
 

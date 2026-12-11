@@ -1,4 +1,4 @@
-.PHONY: help start stop restart status logs health reindex setup format lint test test-cov docker-running smoke clean
+.PHONY: help start stop restart status logs health reindex ui node-pinned setup format lint test test-cov docker-running smoke clean
 
 # Default target
 help: ## Show this help message
@@ -34,8 +34,21 @@ health: ## Check all services health
 reindex: ## Rebuild the Index from every Paper the curator holds, in the API container. Needs the stack running
 	docker compose exec -T api python -m src.reindex
 
+# Interface
+ui: node-pinned frontend/node_modules ## Start the interface on http://127.0.0.1:3000, which reaches the API at API_BASE_URL. Needs Node 26 and pnpm 11
+	pnpm --dir frontend dev
+
+# Installed when missing, and again when the interface's dependencies change.
+frontend/node_modules: frontend/package.json frontend/pnpm-lock.yaml
+	pnpm --dir frontend install --frozen-lockfile
+	@touch $@
+
+node-pinned:
+	@[ "$$(node --version 2>/dev/null | cut -d. -f1)" = "v$$(cat frontend/.nvmrc)" ] || { echo "The interface needs Node $$(cat frontend/.nvmrc), as frontend/.nvmrc pins it. Switch to it with: nvm use $$(cat frontend/.nvmrc)" >&2; exit 1; }
+
 # Development
-setup: ## Install dependencies, enable git hooks and generate missing secrets
+# The interface's dependencies too, which the pre-commit hook's ESLint and Prettier need.
+setup: frontend/node_modules ## Install dependencies, enable git hooks and generate missing secrets
 	uv sync
 	git config core.hooksPath .githooks
 	scripts/generate-secrets.sh

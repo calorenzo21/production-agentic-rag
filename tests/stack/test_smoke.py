@@ -9,6 +9,7 @@ import re
 import ssl
 import subprocess
 import tomllib
+from collections.abc import Iterator
 from pathlib import Path
 
 import httpx
@@ -113,23 +114,89 @@ def ollama_model() -> str:
     return model if ":" in model.rsplit("/", 1)[-1] else f"{model}:latest"
 
 
-def test_a_real_question_gets_an_answer_from_native_ollama_with_ollama_model_and_papers_rag_db_holds_as_sources() -> None:
-    model = ollama_model()
+def ask(question: dict[str, str]) -> httpx.Response:
+    """Ask the API a question through /ask, as long as it waits for Ollama, OLLAMA_TIMEOUT by default."""
+    return httpx.post("http://localhost:8000/api/v1/ask", json=question, timeout=300)
 
-    # As long as the API waits for Ollama, OLLAMA_TIMEOUT by default, as Ollama may load the model first.
-    response = httpx.post("http://localhost:8000/api/v1/ask", json={"query": "What can language models do?"}, timeout=300)
+
+CONVERSATIONS = "http://localhost:8000/api/v1/conversations"
+
+
+@pytest.fixture(scope="module")
+def conversations_started() -> Iterator[set[str]]:
+    """
+    The ids of the Conversations the checks start, which the API deletes once they are done, whether or not they pass, so
+    that the smoke leaves none of them in rag_db, which it checks.
+    """
+    started: set[str] = set()
+    yield started
+    # For each, what deleting it answers, then what opening it answers.
+    statuses: dict[str, tuple[int, int]] = {}
+    for conversation_id in started:
+        conversation = f"{CONVERSATIONS}/{conversation_id}"
+        deleted = httpx.delete(conversation, timeout=10)
+        statuses[conversation_id] = (deleted.status_code, httpx.get(conversation, timeout=10).status_code)
+    # Each deleted, then gone.
+    assert statuses == dict.fromkeys(started, (204, 404))
+
+
+@pytest.fixture(scope="module")
+def real_answer(conversations_started: set[str]) -> dict:
+    """
+    A real question's Answer, from the native Ollama, with OLLAMA_MODEL, which may load the model first. Its Conversation
+    is deleted once the checks are done.
+    """
+    response = ask({"query": "What can language models do?"})
 
     assert response.status_code == 200, response.text
-    answer = response.json()
-    assert answer["answer"]
+    answer: dict = response.json()
+    conversations_started.add(answer["conversation_id"])
+    return answer
+
+
+def test_a_real_question_gets_an_answer_from_native_ollama_with_ollama_model_and_papers_rag_db_holds_as_sources(
+    real_answer: dict,
+) -> None:
+    model = ollama_model()
+
+    assert real_answer["answer"]
     # Each Source with the PDF link of the Version rag_db holds.
     held = set(superuser_sql("rag_db", "SELECT arxiv_id, pdf_url FROM papers").splitlines())
-    sources = {f"{source['arxiv_id']}|{source['pdf_url']}" for source in answer["sources"]}
-    assert sources, answer
+    sources = {f"{source['arxiv_id']}|{source['pdf_url']}" for source in real_answer["sources"]}
+    assert sources, real_answer
     assert sources <= held
     # The native Ollama keeps the model that wrote the Answer loaded for a while, 5 minutes by default.
     loaded = httpx.get("http://localhost:11434/api/ps", timeout=10).json()["models"]
     assert model in {loaded_model["name"] for loaded_model in loaded}
+
+
+def stream(question: dict[str, str]) -> list[dict]:
+    """
+    Ask the API a question through /stream, as long as it waits for Ollama, OLLAMA_TIMEOUT by default, and return its
+    events, each the JSON its data holds, in the order they came.
+    """
+    response = httpx.post("http://localhost:8000/api/v1/stream", json=question, timeout=300)
+
+    assert response.status_code == 200, response.text
+    return [json.loads(event.removeprefix("data: ")) for event in response.text.split("\n\n") if event]
+
+
+def test_a_follow_up_in_the_real_questions_conversation_gets_an_answer_and_a_search_query_of_its_own(
+    real_answer: dict, conversations_started: set[str]
+) -> None:
+    question = "What are their limitations?"
+
+    # Through /stream, the interface's endpoint, so that each endpoint answers a real question against the native
+    # Ollama, as the real question goes through /ask.
+    sent = stream({"query": question, "conversation_id": real_answer["conversation_id"]})
+
+    first, last = sent[0], sent[-1]
+    # Deleted too, should the follow-up have started a Conversation of its own.
+    conversations_started.add(first["conversation_id"])
+    assert first["conversation_id"] == real_answer["conversation_id"]
+    assert (last.get("done"), bool(last.get("answer"))) == (True, True), last
+    # The standalone question the model rewrote it into, as its words name nothing to search for.
+    assert first["search_query"] not in {question, real_answer["search_query"]}, first
 
 
 def test_the_api_names_ollama_model_as_the_default_among_the_models_native_ollama_has_that_can_write_an_answer() -> None:
