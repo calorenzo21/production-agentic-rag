@@ -1,10 +1,12 @@
 "use client";
 
+import { useRef, useState } from "react";
 import { useAnswers } from "@/lib/use-answers";
 import { useFollow } from "@/lib/use-follow";
 import { AnswerView } from "./answer-view";
 import { Composer } from "./composer";
 import { CuratorAvatar } from "./curator-avatar";
+import { ExampleQuestions } from "./example-questions";
 import { Glow } from "./glow";
 
 /** The Conversation the researcher is in, with where they ask its next question. */
@@ -12,6 +14,8 @@ export function ConversationPanel() {
   const { answers, writing, ask, stop } = useAnswers();
   // The newest text stays in view as it arrives, until the researcher scrolls up to read, and again once they ask.
   const { pane, onScroll, follow } = useFollow<HTMLElement>(answers);
+  const [query, setQuery] = useState("");
+  const questionBox = useRef<HTMLTextAreaElement>(null);
 
   return (
     <main className="glass flex min-w-0 flex-1 flex-col overflow-hidden rounded-[2.25rem]">
@@ -34,12 +38,23 @@ export function ConversationPanel() {
             What would you like to know about the Papers?
           </p>
         </div>
+        {answers.length === 0 && (
+          <ExampleQuestions
+            onChoose={(example) => {
+              setQuery(example);
+              questionBox.current?.focus();
+            }}
+          />
+        )}
         {answers.map((answer) => (
           <AnswerView key={answer.id} answer={answer} />
         ))}
       </section>
       <div className="p-3">
         <Composer
+          query={query}
+          onQueryChange={setQuery}
+          questionRef={questionBox}
           writing={writing}
           onAsk={(question) => {
             follow();

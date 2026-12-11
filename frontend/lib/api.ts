@@ -28,6 +28,12 @@ export interface Question {
   query: string;
   /** Without one, the API answers with OLLAMA_MODEL. */
   model?: string;
+  /** How many Chunks the Answer is written from, 1 to 10. */
+  top_k: number;
+  /** Whether the Search is by words and meaning, rather than by words alone. */
+  use_hybrid: boolean;
+  /** The Categories whose Chunks the Answer may be written from. Without them, those of every Category. */
+  categories?: string[];
 }
 
 /**

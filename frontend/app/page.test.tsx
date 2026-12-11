@@ -1,4 +1,10 @@
-import { render, screen, waitFor, within } from "@testing-library/react";
+import {
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import userEvent, { type UserEvent } from "@testing-library/user-event";
 import { expect, test } from "vitest";
 import { FakeStream, fakeApi } from "@/test/fake-api";
@@ -46,6 +52,18 @@ async function modelSelector() {
   const selector = await screen.findByRole("combobox", { name: "Model" });
   await waitFor(() => expect(selector).toBeEnabled());
   return selector;
+}
+
+/** Show the controls for how the question is searched, which Gradio's app holds in its closed "Advanced Options". */
+function openSettings(user: UserEvent) {
+  return user.click(screen.getByRole("button", { name: "Settings" }));
+}
+
+/** Slide the number of Chunks to the value, which user-event cannot, as it does not step a slider with the keyboard. */
+function setChunks(value: number) {
+  fireEvent.change(screen.getByRole("slider", { name: "Chunks" }), {
+    target: { value: String(value) },
+  });
 }
 
 function offered(selector: HTMLElement) {
@@ -112,7 +130,7 @@ test("sending a question shows the Answer piece by piece as the stream delivers 
   stream.finish();
 });
 
-test("the question is sent with the chosen model", async () => {
+test("a question is sent with the values the controls hold", async () => {
   const stream = new FakeStream();
   fakeApi({
     models: { default: "llama3.2:1b", models: ["llama3.2:1b", "qwen2.5:7b"] },
@@ -122,13 +140,143 @@ test("the question is sent with the chosen model", async () => {
   render(<Page />);
 
   await user.selectOptions(await modelSelector(), "qwen2.5:7b");
+  await openSettings(user);
+  setChunks(5);
+  await user.click(
+    screen.getByRole("switch", { name: "Search by words and meaning" }),
+  );
+  await user.type(screen.getByRole("textbox", { name: "Categories" }), "cs.LG");
   await ask(user, "What are transformers?");
 
   await waitFor(() =>
     expect(stream.questions).toEqual([
-      { query: "What are transformers?", model: "qwen2.5:7b" },
+      {
+        query: "What are transformers?",
+        model: "qwen2.5:7b",
+        top_k: 5,
+        use_hybrid: false,
+        categories: ["cs.LG"],
+      },
     ]),
   );
+});
+
+test("a question is sent with 3 Chunks, by words and meaning and without Categories, by default", async () => {
+  const stream = new FakeStream();
+  fakeApi({ stream });
+  const user = userEvent.setup();
+  render(<Page />);
+
+  await modelSelector();
+  await ask(user, "What are transformers?");
+
+  await waitFor(() =>
+    expect(stream.questions).toEqual([
+      {
+        query: "What are transformers?",
+        model: "llama3.2:1b",
+        top_k: 3,
+        use_hybrid: true,
+      },
+    ]),
+  );
+});
+
+test.each([
+  [0, 1],
+  [15, 10],
+])(
+  "the Chunks slid to %i send %i, as a question takes 1 to 10",
+  async (slid, sent) => {
+    const stream = new FakeStream();
+    fakeApi({ stream });
+    const user = userEvent.setup();
+    render(<Page />);
+
+    await openSettings(user);
+    setChunks(slid);
+    await ask(user, "What are transformers?");
+
+    await waitFor(() =>
+      expect(stream.questions).toEqual([
+        expect.objectContaining({ top_k: sent }),
+      ]),
+    );
+  },
+);
+
+test("the Categories are sent as written between the commas, trimmed", async () => {
+  const stream = new FakeStream();
+  fakeApi({ stream });
+  const user = userEvent.setup();
+  render(<Page />);
+
+  await openSettings(user);
+  await user.type(
+    screen.getByRole("textbox", { name: "Categories" }),
+    " cs.AI ,cs.LG,, cs.CL ,",
+  );
+  await ask(user, "What are transformers?");
+
+  await waitFor(() =>
+    expect(stream.questions).toEqual([
+      expect.objectContaining({ categories: ["cs.AI", "cs.LG", "cs.CL"] }),
+    ]),
+  );
+});
+
+test("blank Categories send none", async () => {
+  const stream = new FakeStream();
+  fakeApi({ stream });
+  const user = userEvent.setup();
+  render(<Page />);
+
+  await openSettings(user);
+  await user.type(screen.getByRole("textbox", { name: "Categories" }), " , ");
+  await ask(user, "What are transformers?");
+
+  await waitFor(() => expect(stream.questions).toHaveLength(1));
+  expect(stream.questions[0]).not.toHaveProperty("categories");
+});
+
+test("an example question can be asked", async () => {
+  const stream = new FakeStream();
+  fakeApi({ stream });
+  const user = userEvent.setup();
+  render(<Page />);
+
+  const examples = screen.getByRole("list", { name: "Example questions" });
+  await user.click(
+    within(examples).getByRole("button", {
+      name: "How do convolutional neural networks work?",
+    }),
+  );
+  await user.click(screen.getByRole("button", { name: "Send" }));
+
+  await waitFor(() =>
+    expect(stream.questions).toEqual([
+      expect.objectContaining({
+        query: "How do convolutional neural networks work?",
+      }),
+    ]),
+  );
+});
+
+test("the example questions are offered only before the first question", async () => {
+  const stream = new FakeStream();
+  fakeApi({ stream });
+  const user = userEvent.setup();
+  render(<Page />);
+
+  expect(
+    screen.getByRole("list", { name: "Example questions" }),
+  ).toBeInTheDocument();
+  await ask(user, "What are transformers?");
+
+  await theAnswer();
+  expect(
+    screen.queryByRole("list", { name: "Example questions" }),
+  ).not.toBeInTheDocument();
 });
 
 test("the Answer is rendered as Markdown, and its raw HTML is not", async () => {
@@ -281,6 +429,30 @@ test("sending is disabled while an Answer is being written", async () => {
   stream.write(" a neural network architecture.");
   stream.finish();
   await waitFor(() => expect(canSend()).toBe(true));
+});
+
+test("Enter in the Categories sends no other question while an Answer is being written", async () => {
+  const stream = new FakeStream();
+  fakeApi({ stream });
+  const user = userEvent.setup();
+  render(<Page />);
+
+  await ask(user, "What are transformers?");
+  stream.start();
+  stream.write("Transformers are");
+  await within(await theAnswer()).findByText("Transformers are");
+  await user.type(
+    screen.getByRole("textbox", { name: "Question" }),
+    "And BERT?",
+  );
+  await openSettings(user);
+  await user.type(
+    screen.getByRole("textbox", { name: "Categories" }),
+    "cs.CL{Enter}",
+  );
+
+  expect(screen.getAllByRole("article", { name: "Answer" })).toHaveLength(1);
+  expect(stream.questions).toHaveLength(1);
 });
 
 test("Stop cancels the request, and another question can be sent", async () => {

@@ -1,35 +1,52 @@
 "use client";
 
-import { type FormEvent, useState } from "react";
+import { type FormEvent, type Ref, useId, useState } from "react";
 import type { Question } from "@/lib/api";
 import { useModels } from "@/lib/use-models";
-import { SendIcon, StopIcon } from "./icons";
+import { ChevronDownIcon, SendIcon, SettingsIcon, StopIcon } from "./icons";
 import { ModelSelector } from "./model-selector";
+import {
+  SearchSettings,
+  defaultSettings,
+  questionFields,
+} from "./search-settings";
 
 /** Where the researcher writes a question and chooses how it is answered. */
 export function Composer({
+  query,
+  onQueryChange,
+  questionRef,
   writing,
   onAsk,
   onStop,
 }: {
+  /** The question as the researcher is writing it. */
+  query: string;
+  onQueryChange: (query: string) => void;
+  questionRef: Ref<HTMLTextAreaElement>;
   /** Whether an Answer is being written, during which Stop takes Send's place, so that no other question is sent. */
   writing: boolean;
   onAsk: (question: Question) => void;
   onStop: () => void;
 }) {
   const { choice, choose } = useModels();
-  const [query, setQuery] = useState("");
+  const [settings, setSettings] = useState(defaultSettings);
+  // Closed at first, as Gradio's "Advanced Options" are. Closing them keeps what they hold.
+  const [showSettings, setShowSettings] = useState(false);
+  const settingsId = useId();
   const canSend = query.trim() !== "";
 
   function submit(event: FormEvent) {
     event.preventDefault();
-    if (!canSend) return;
+    // Without Send, Enter in the Categories still submits the form, as its only text field.
+    if (writing || !canSend) return;
     onAsk({
       query: query.trim(),
       // When the API lists no model, it still answers with its default, or tells why it cannot.
       model: choice.status === "ready" ? choice.chosen : undefined,
+      ...questionFields(settings),
     });
-    setQuery("");
+    onQueryChange("");
   }
 
   return (
@@ -38,17 +55,37 @@ export function Composer({
         Question
       </label>
       <textarea
+        ref={questionRef}
         id="question"
         rows={2}
         // As long as the API takes a question.
         maxLength={1000}
         value={query}
-        onChange={(event) => setQuery(event.target.value)}
+        onChange={(event) => onQueryChange(event.target.value)}
         placeholder="Ask a question about the Papers…"
         className="block w-full resize-none bg-transparent text-base leading-relaxed text-white/90 caret-[#9fe07a] outline-none placeholder:text-white/45"
       />
+      <SearchSettings
+        id={settingsId}
+        hidden={!showSettings}
+        settings={settings}
+        onChange={setSettings}
+      />
       <div className="mt-5 flex items-center justify-between gap-3">
-        <ModelSelector choice={choice} onChoose={choose} />
+        <div className="flex min-w-0 items-center gap-3">
+          <ModelSelector choice={choice} onChoose={choose} />
+          <button
+            type="button"
+            aria-expanded={showSettings}
+            aria-controls={settingsId}
+            onClick={() => setShowSettings((shown) => !shown)}
+            className="group flex h-14 shrink-0 cursor-pointer items-center gap-2.5 rounded-full border border-white/10 bg-black/35 px-4 text-sm text-white/85 transition-colors hover:border-white/20 aria-expanded:border-white/25"
+          >
+            <SettingsIcon className="size-5 text-ember" />
+            Settings
+            <ChevronDownIcon className="size-4 text-white/55 transition-transform group-aria-expanded:rotate-180" />
+          </button>
+        </div>
         {writing ? (
           <button
             type="button"
