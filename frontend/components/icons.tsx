@@ -35,6 +35,14 @@ export function SendIcon(props: SVGProps<SVGSVGElement>) {
   );
 }
 
+export function StopIcon(props: SVGProps<SVGSVGElement>) {
+  return (
+    <Icon {...props}>
+      <rect x="6" y="6" width="12" height="12" rx="2.5" fill="currentColor" />
+    </Icon>
+  );
+}
+
 export function ChevronDownIcon(props: SVGProps<SVGSVGElement>) {
   return (
     <Icon {...props}>
@@ -59,6 +67,41 @@ export function ConversationIcon(props: SVGProps<SVGSVGElement>) {
       <path d="M20.37 12.98A8.5 8.5 0 1 0 5.04 16.38L3.5 20.5l3.62-2.04a8.5 8.5 0 0 0 6.36 1.41" />
       <circle cx="17" cy="16.6" r="2.9" />
       <path d="m19.2 18.8 1.8 1.8" />
+    </Icon>
+  );
+}
+
+export function PersonIcon(props: SVGProps<SVGSVGElement>) {
+  return (
+    <Icon {...props}>
+      <circle cx="12" cy="8" r="4" />
+      <path d="M20 21c0-3.87-3.58-7-8-7s-8 3.13-8 7" />
+    </Icon>
+  );
+}
+
+export function PaperIcon(props: SVGProps<SVGSVGElement>) {
+  return (
+    <Icon {...props}>
+      <path d="M14 3H8a3 3 0 0 0-3 3v12a3 3 0 0 0 3 3h8a3 3 0 0 0 3-3V8Z" />
+      <path d="M14 3v5h5M9 13h6M9 17h4" />
+    </Icon>
+  );
+}
+
+export function CopyIcon(props: SVGProps<SVGSVGElement>) {
+  return (
+    <Icon {...props}>
+      <rect x="8" y="8" width="12" height="12" rx="3" />
+      <path d="M16 8V6.5A2.5 2.5 0 0 0 13.5 4h-7A2.5 2.5 0 0 0 4 6.5v7A2.5 2.5 0 0 0 6.5 16H8" />
+    </Icon>
+  );
+}
+
+export function CheckIcon(props: SVGProps<SVGSVGElement>) {
+  return (
+    <Icon {...props}>
+      <path d="m5 12.5 4.5 4.5L19 7.5" />
     </Icon>
   );
 }

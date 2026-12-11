@@ -1,9 +1,18 @@
+"use client";
+
+import { useAnswers } from "@/lib/use-answers";
+import { useFollow } from "@/lib/use-follow";
+import { AnswerView } from "./answer-view";
 import { Composer } from "./composer";
 import { CuratorAvatar } from "./curator-avatar";
 import { Glow } from "./glow";
 
 /** The Conversation the researcher is in, with where they ask its next question. */
 export function ConversationPanel() {
+  const { answers, writing, ask, stop } = useAnswers();
+  // The newest text stays in view as it arrives, until the researcher scrolls up to read, and again once they ask.
+  const { pane, onScroll, follow } = useFollow<HTMLElement>(answers);
+
   return (
     <main className="glass flex min-w-0 flex-1 flex-col overflow-hidden rounded-[2.25rem]">
       <Glow className="-top-44 -left-40 size-[30rem] bg-[#87a855]/45 blur-[100px]" />
@@ -14,8 +23,10 @@ export function ConversationPanel() {
         </h1>
       </header>
       <section
+        ref={pane}
         aria-label="Answers"
-        className="flex-1 overflow-y-auto px-9 py-6"
+        onScroll={onScroll}
+        className="flex flex-1 flex-col gap-7 overflow-y-auto px-9 py-6"
       >
         <div className="flex items-start gap-4">
           <CuratorAvatar />
@@ -23,9 +34,19 @@ export function ConversationPanel() {
             What would you like to know about the Papers?
           </p>
         </div>
+        {answers.map((answer) => (
+          <AnswerView key={answer.id} answer={answer} />
+        ))}
       </section>
       <div className="p-3">
-        <Composer />
+        <Composer
+          writing={writing}
+          onAsk={(question) => {
+            follow();
+            ask(question);
+          }}
+          onStop={stop}
+        />
       </div>
     </main>
   );
