@@ -805,7 +805,7 @@ test("deleting the open Conversation leaves it, and the next question starts a n
   expect(stream.questions[0]).not.toHaveProperty("conversation_id");
 });
 
-test("opening a Conversation deleted elsewhere shows the API's message, and the next question starts a new one", async () => {
+test("opening a Conversation deleted elsewhere shows the API's message, removes it from the list and leaves a new one", async () => {
   const stream = new FakeStream();
   const held = fakeApi({ stream, conversations: [aboutTransformers] });
   const user = userEvent.setup();
@@ -820,27 +820,40 @@ test("opening a Conversation deleted elsewhere shows the API's message, and the 
   expect(await theAnswers().findByRole("alert")).toHaveTextContent(
     "Conversation not found",
   );
+  await waitFor(() => expect(listedConversations()).toEqual([]));
   await ask(user, "What is BERT?");
   await waitFor(() => expect(stream.questions).toHaveLength(1));
   expect(stream.questions[0]).not.toHaveProperty("conversation_id");
 });
 
-test("a follow-up in a Conversation deleted elsewhere shows the API's message", async () => {
-  fakeApi({
-    stream: { status: 404, detail: "Conversation not found" },
-    conversations: [aboutTransformers],
+test("a follow-up in a Conversation deleted elsewhere shows the API's message, removes it from the list and leaves a new one", async () => {
+  const next = new FakeStream();
+  const held = fakeApi({
+    stream: [{ status: 404, detail: "Conversation not found" }, next],
+    conversations: [aboutFewShot, aboutTransformers],
   });
   const user = userEvent.setup();
   render(<Page />);
 
   await openConversation(user, "What are transformers?");
   await untilShown(2);
+  held.splice(1);
   await ask(user, "Which of them is the largest?");
 
-  const followUp = theAnswers().getAllByRole("article", { name: "Answer" })[2];
-  expect(await within(followUp).findByRole("alert")).toHaveTextContent(
+  expect(await theAnswers().findByRole("alert")).toHaveTextContent(
     "Conversation not found",
   );
+  expect(
+    theAnswers().queryByRole("article", { name: "Answer" }),
+  ).not.toBeInTheDocument();
+  await waitFor(() =>
+    expect(listedConversations()).toEqual([
+      "Can a language model learn from a few examples?",
+    ]),
+  );
+  await ask(user, "What is BERT?");
+  await waitFor(() => expect(next.questions).toHaveLength(1));
+  expect(next.questions[0]).not.toHaveProperty("conversation_id");
 });
 
 test("a stopped first question leaves no Conversation, so the next question starts one", async () => {

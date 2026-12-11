@@ -9,7 +9,8 @@ import { ConversationPanel } from "./conversation-panel";
 /** The researcher's Conversations, beside the one they are in. */
 export function Conversations() {
   const { listing, refresh, remove } = useConversationList();
-  // The list shows the Conversation once its first Answer is saved, and the most recently active first.
+  // The list shows the Conversation once its first Answer is saved, the most recently active first, and no longer once
+  // it turns out to have been deleted elsewhere.
   const conversation = useConversation(refresh);
   // The newest text stays in view as it arrives, until the researcher scrolls up to read, and again once they ask or
   // come to another Conversation.
@@ -37,7 +38,7 @@ export function Conversations() {
       <ConversationPanel
         answers={conversation.answers}
         isNew={conversation.conversationId === undefined}
-        openingError={conversation.openingError}
+        conversationError={conversation.conversationError}
         writing={conversation.writing}
         pane={pane}
         onScroll={onScroll}

@@ -1,7 +1,20 @@
 /** The API, reached through the interface's own server, which forwards /api/v1/* to it. */
 
 /** A failure the API told of, with its fixed message, which the researcher is shown. */
-export class ApiError extends Error {}
+export class ApiError extends Error {
+  /** The HTTP status the API answered with. */
+  readonly status: number;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.status = status;
+  }
+}
+
+/** Whether the failure is the API's 404 for a Conversation it does not hold, as one deleted elsewhere. */
+export function isConversationGone(error: unknown) {
+  return error instanceof ApiError && error.status === 404;
+}
 
 export interface ModelList {
   /** OLLAMA_MODEL, which Ollama may not have. */
@@ -12,7 +25,7 @@ export interface ModelList {
 
 export async function getModels(signal?: AbortSignal): Promise<ModelList> {
   const response = await fetch("/api/v1/models", { signal });
-  if (!response.ok) throw new ApiError(await detail(response));
+  if (!response.ok) throw await failure(response);
   return response.json();
 }
 
@@ -65,7 +78,8 @@ export type AnswerEvent =
 /**
  * The question's Answer, as /stream delivers it, event by event.
  *
- * @throws ApiError when the API fails before the Answer starts, as with a 503 or a 422
+ * @throws ApiError when the API fails before the Answer starts, as with a 503 or a 422, or a 404 for a Conversation it
+ *   does not hold
  */
 export async function* streamAnswer(
   question: Question,
@@ -77,7 +91,7 @@ export async function* streamAnswer(
     body: JSON.stringify(question),
     signal,
   });
-  if (!response.ok) throw new ApiError(await detail(response));
+  if (!response.ok) throw await failure(response);
   // EventSource cannot send a POST, so the server-sent events are read here, as the network delivers them: an event can
   // arrive in pieces, and several in one.
   const reader = response
@@ -112,7 +126,7 @@ export async function listConversations(
   signal?: AbortSignal,
 ): Promise<ConversationSummary[]> {
   const response = await fetch("/api/v1/conversations?limit=100", { signal });
-  if (!response.ok) throw new ApiError(await detail(response));
+  if (!response.ok) throw await failure(response);
   return (await response.json()).conversations;
 }
 
@@ -140,7 +154,7 @@ export async function getConversation(
     `/api/v1/conversations/${encodeURIComponent(id)}`,
     { signal },
   );
-  if (!response.ok) throw new ApiError(await detail(response));
+  if (!response.ok) throw await failure(response);
   return (await response.json()).answers;
 }
 
@@ -155,13 +169,18 @@ export async function deleteConversation(id: string): Promise<void> {
     { method: "DELETE" },
   );
   if (!response.ok && response.status !== 404) {
-    throw new ApiError(await detail(response));
+    throw await failure(response);
   }
 }
 
 /** The API's fixed message for the failure, when the API told why, or the message given otherwise. */
 export function messageOf(error: unknown, otherwise: string) {
   return error instanceof ApiError ? error.message : otherwise;
+}
+
+/** The API's failure, with its fixed message. */
+async function failure(response: Response) {
+  return new ApiError(await detail(response), response.status);
 }
 
 /** The API's fixed message for a failure, which FastAPI sends as the detail. */

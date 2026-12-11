@@ -13,7 +13,7 @@ import { Glow } from "./glow";
 export function ConversationPanel({
   answers,
   isNew,
-  openingError,
+  conversationError,
   writing,
   pane,
   onScroll,
@@ -23,8 +23,8 @@ export function ConversationPanel({
   answers: Answer[];
   /** Whether the Conversation is a new one, which its first question starts. */
   isNew: boolean;
-  /** Why the Conversation the researcher chose could not be opened, when it could not. */
-  openingError?: string;
+  /** Why the Conversation the researcher chose could not be opened or continued, when it could not. */
+  conversationError?: string;
   /** Whether an Answer is being written, during which no other question is sent. */
   writing: boolean;
   /** The pane the Answers scroll in. */
@@ -57,14 +57,14 @@ export function ConversationPanel({
             What would you like to know about the Papers?
           </p>
         </div>
-        {openingError && (
+        {conversationError && (
           <div className="flex items-start gap-4">
             <CuratorAvatar />
             <p
               role="alert"
               className="rounded-3xl rounded-tl-md bg-bubble px-6 py-4 text-sm leading-relaxed text-[#f4b39b]"
             >
-              {openingError}
+              {conversationError}
             </p>
           </div>
         )}

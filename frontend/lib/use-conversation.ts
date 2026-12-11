@@ -6,6 +6,7 @@ import {
   type SavedAnswer,
   type Source,
   getConversation,
+  isConversationGone,
   messageOf,
   streamAnswer,
 } from "./api";
@@ -32,16 +33,17 @@ const incomplete = "The Answer could not be completed.";
 /**
  * The Conversation the researcher is in, with its Answers, each written as /stream delivers it.
  *
- * @param onSaved called once an Answer is complete, which the API saved in its Conversation before saying so
+ * @param onChange called when the Conversations the API holds have changed: once an Answer is complete, which the API
+ *   saved before saying so, or once the Conversation turns out to have been deleted elsewhere
  */
-export function useConversation(onSaved: () => void) {
+export function useConversation(onChange: () => void) {
   /** Until its first Answer is complete, none: the next question starts a Conversation. */
   const [conversationId, setConversationId] = useState<string>();
   /** The same, for what is done once the API answers, by when the researcher may be in another. */
   const current = useRef<string>(undefined);
   const [answers, setAnswers] = useState<Answer[]>([]);
-  /** Why the Conversation the researcher chose could not be opened, when it could not. */
-  const [openingError, setOpeningError] = useState<string>();
+  /** Why the Conversation the researcher chose could not be opened or continued, when it could not. */
+  const [conversationError, setConversationError] = useState<string>();
   /** The Answer being written. */
   const request = useRef<AbortController>(null);
   /** The Conversation being opened. */
@@ -71,7 +73,7 @@ export function useConversation(onSaved: () => void) {
         all.map((answer) => (answer.id === id ? change(answer) : answer)),
       );
 
-    setOpeningError(undefined);
+    setConversationError(undefined);
     setAnswers((all) => [
       ...all,
       { id, question: question.query, text: "", sources: [], state: "writing" },
@@ -98,7 +100,7 @@ export function useConversation(onSaved: () => void) {
             state: "done",
           }));
           enter(placedIn);
-          onSaved();
+          onChange();
         } else if ("sources" in event) {
           update((answer) => ({ ...answer, sources: event.sources }));
         } else {
@@ -116,6 +118,10 @@ export function useConversation(onSaved: () => void) {
           : answer,
       );
     } catch (error) {
+      if (!controller.signal.aborted && isConversationGone(error)) {
+        leaveGone(error);
+        return;
+      }
       update((answer) =>
         controller.signal.aborted
           ? { ...answer, state: "stopped" }
@@ -143,7 +149,7 @@ export function useConversation(onSaved: () => void) {
     opening.current?.abort();
     enter(id);
     setAnswers([]);
-    setOpeningError(undefined);
+    setConversationError(undefined);
   }
 
   /** Show the Conversation's Answers as they were shown, for the next question to continue it. */
@@ -158,9 +164,13 @@ export function useConversation(onSaved: () => void) {
       saved = await getConversation(id, controller.signal);
     } catch (error) {
       if (controller.signal.aborted) return;
-      // As when it was deleted elsewhere: the next question starts a new one.
+      if (isConversationGone(error)) {
+        leaveGone(error);
+        return;
+      }
+      // The next question starts a new one.
       enter(undefined);
-      setOpeningError(
+      setConversationError(
         messageOf(error, "The Conversation could not be opened."),
       );
       return;
@@ -175,6 +185,16 @@ export function useConversation(onSaved: () => void) {
     }));
     // Before any the researcher asked for while it opened.
     setAnswers((since) => [...shown, ...since]);
+  }
+
+  /**
+   * Leave the Conversation the API no longer holds, as one deleted elsewhere, for a new one, telling the researcher why.
+   * The list no longer shows it.
+   */
+  function leaveGone(error: unknown) {
+    leaveFor(undefined);
+    setConversationError(messageOf(error, "Conversation not found"));
+    onChange();
   }
 
   /** Leave the Conversation for a new one, which the next question starts. */
@@ -192,7 +212,7 @@ export function useConversation(onSaved: () => void) {
   return {
     conversationId,
     answers,
-    openingError,
+    conversationError,
     writing,
     ask,
     stop,
