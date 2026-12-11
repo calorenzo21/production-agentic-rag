@@ -34,16 +34,32 @@ export interface Question {
   use_hybrid: boolean;
   /** The Categories whose Chunks the Answer may be written from. Without them, those of every Category. */
   categories?: string[];
+  /** The Conversation the question continues. Without one, it starts a new Conversation. */
+  conversation_id?: string;
+}
+
+/**
+ * Where the question stands in its Conversation, as the first event of /stream reports it: the Conversation it belongs
+ * to, and the question the Search used, rewritten with that Conversation's history when it is a follow-up.
+ */
+interface InConversation {
+  /** The question the Search used: for a follow-up, the standalone question it was rewritten into. */
+  search_query: string;
+  /**
+   * The Conversation the question continues, or the one it starts, which exists only once the Answer is saved, so that a
+   * stopped or failed first question leaves no Conversation.
+   */
+  conversation_id: string;
 }
 
 /**
  * An event of /stream: the Sources first, then each piece of the Answer's text, then the whole Answer once it is saved,
- * or an error with the API's fixed message.
+ * or an error with the API's fixed message. When no Chunk matches, a single final event carries what the first would.
  */
 export type AnswerEvent =
-  | { sources: Source[] }
+  | ({ sources: Source[] } & InConversation)
   | { chunk: string }
-  | { answer: string; done: true }
+  | ({ answer: string; done: true } & Partial<InConversation>)
   | { error: string };
 
 /**
@@ -79,6 +95,73 @@ export async function* streamAnswer(
       yield JSON.parse(event.replace(/^data: /, ""));
     }
   }
+}
+
+/** A Conversation as the list shows it, without its Answers. */
+export interface ConversationSummary {
+  /** The conversation_id a question gives to continue it. */
+  id: string;
+  /** Its first question, as written, as Conversations have no titles of their own. */
+  name: string;
+  /** When its last Answer was saved, in ISO 8601. */
+  last_answer_saved_at: string;
+}
+
+/** The Conversations the API holds, the one whose last Answer is newest first, as many as it lists at once. */
+export async function listConversations(
+  signal?: AbortSignal,
+): Promise<ConversationSummary[]> {
+  const response = await fetch("/api/v1/conversations?limit=100", { signal });
+  if (!response.ok) throw new ApiError(await detail(response));
+  return (await response.json()).conversations;
+}
+
+/** An Answer as its Conversation holds it, with the question it replies to. */
+export interface SavedAnswer {
+  /** The question, as the researcher wrote it. */
+  question: string;
+  /** The question the Search used: for a follow-up, the standalone question it was rewritten into. */
+  search_query: string;
+  text: string;
+  /** Its Sources as they were shown. */
+  sources: Source[];
+}
+
+/**
+ * The Conversation's Answers, in order.
+ *
+ * @throws ApiError when the API cannot return them, as with a 404 for a Conversation that does not exist
+ */
+export async function getConversation(
+  id: string,
+  signal?: AbortSignal,
+): Promise<SavedAnswer[]> {
+  const response = await fetch(
+    `/api/v1/conversations/${encodeURIComponent(id)}`,
+    { signal },
+  );
+  if (!response.ok) throw new ApiError(await detail(response));
+  return (await response.json()).answers;
+}
+
+/**
+ * Delete the Conversation with its Answers. One the API no longer holds, as one deleted elsewhere, is gone all the same.
+ *
+ * @throws ApiError when the API cannot delete it
+ */
+export async function deleteConversation(id: string): Promise<void> {
+  const response = await fetch(
+    `/api/v1/conversations/${encodeURIComponent(id)}`,
+    { method: "DELETE" },
+  );
+  if (!response.ok && response.status !== 404) {
+    throw new ApiError(await detail(response));
+  }
+}
+
+/** The API's fixed message for the failure, when the API told why, or the message given otherwise. */
+export function messageOf(error: unknown, otherwise: string) {
+  return error instanceof ApiError ? error.message : otherwise;
 }
 
 /** The API's fixed message for a failure, which FastAPI sends as the detail. */

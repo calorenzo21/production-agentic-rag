@@ -1,0 +1,203 @@
+"use client";
+
+import { useEffect, useRef, useState } from "react";
+import {
+  type Question,
+  type SavedAnswer,
+  type Source,
+  getConversation,
+  messageOf,
+  streamAnswer,
+} from "./api";
+
+/** An Answer in the Conversation, with the question it replies to, as the researcher sees it. */
+export type Answer = {
+  /** Which of the Answers shown it is, so that what arrives for it finds it. */
+  id: number;
+  question: string;
+  /** The question the Search used, once the API reports it: for a follow-up, the standalone question it was rewritten into. */
+  searchQuery?: string;
+  text: string;
+  /** The Papers it was written from, best first, which come before its text. */
+  sources: Source[];
+} & (
+  | { state: "writing" | "done" | "stopped" }
+  /** Failed before it was complete, with the API's fixed message when the API told why. */
+  | { state: "failed"; error: string }
+);
+
+/** What the researcher is shown when an Answer could not be completed and the API did not tell why. */
+const incomplete = "The Answer could not be completed.";
+
+/**
+ * The Conversation the researcher is in, with its Answers, each written as /stream delivers it.
+ *
+ * @param onSaved called once an Answer is complete, which the API saved in its Conversation before saying so
+ */
+export function useConversation(onSaved: () => void) {
+  /** Until its first Answer is complete, none: the next question starts a Conversation. */
+  const [conversationId, setConversationId] = useState<string>();
+  /** The same, for what is done once the API answers, by when the researcher may be in another. */
+  const current = useRef<string>(undefined);
+  const [answers, setAnswers] = useState<Answer[]>([]);
+  /** Why the Conversation the researcher chose could not be opened, when it could not. */
+  const [openingError, setOpeningError] = useState<string>();
+  /** The Answer being written. */
+  const request = useRef<AbortController>(null);
+  /** The Conversation being opened. */
+  const opening = useRef<AbortController>(null);
+  /** How many Answers have been shown, which numbers the next. */
+  const numbered = useRef(0);
+
+  useEffect(
+    () => () => {
+      request.current?.abort();
+      opening.current?.abort();
+    },
+    [],
+  );
+
+  function enter(id: string | undefined) {
+    current.current = id;
+    setConversationId(id);
+  }
+
+  async function ask(question: Question) {
+    const id = numbered.current++;
+    const controller = new AbortController();
+    request.current = controller;
+    const update = (change: (answer: Answer) => Answer) =>
+      setAnswers((all) =>
+        all.map((answer) => (answer.id === id ? change(answer) : answer)),
+      );
+
+    setOpeningError(undefined);
+    setAnswers((all) => [
+      ...all,
+      { id, question: question.query, text: "", sources: [], state: "writing" },
+    ]);
+    // The Conversation the question continues or starts, which the next continues once the Answer is complete.
+    let placedIn = conversationId;
+    try {
+      for await (const event of streamAnswer(
+        { ...question, conversation_id: conversationId },
+        controller.signal,
+      )) {
+        // An event read before the request was cancelled, as when the researcher left the Conversation, is not shown.
+        controller.signal.throwIfAborted();
+        if ("conversation_id" in event) {
+          placedIn = event.conversation_id;
+          update((answer) => ({ ...answer, searchQuery: event.search_query }));
+        }
+        if ("chunk" in event) {
+          update((answer) => ({ ...answer, text: answer.text + event.chunk }));
+        } else if ("done" in event) {
+          update((answer) => ({
+            ...answer,
+            text: event.answer,
+            state: "done",
+          }));
+          enter(placedIn);
+          onSaved();
+        } else if ("sources" in event) {
+          update((answer) => ({ ...answer, sources: event.sources }));
+        } else {
+          update((answer) => ({
+            ...answer,
+            state: "failed",
+            error: event.error,
+          }));
+        }
+      }
+      // A stream that ends with neither the whole Answer nor an error leaves it incomplete.
+      update((answer) =>
+        answer.state === "writing"
+          ? { ...answer, state: "failed", error: incomplete }
+          : answer,
+      );
+    } catch (error) {
+      update((answer) =>
+        controller.signal.aborted
+          ? { ...answer, state: "stopped" }
+          : {
+              ...answer,
+              state: "failed",
+              // Otherwise the interface's server could not be reached, or the stream broke off.
+              error: messageOf(error, incomplete),
+            },
+      );
+    }
+  }
+
+  /** Cancel the Answer being written, which the API then neither finishes nor saves. */
+  function stop() {
+    request.current?.abort();
+  }
+
+  /**
+   * Leave the Conversation for another, or for a new one. An Answer being written is cancelled, as when the researcher
+   * leaves the page.
+   */
+  function leaveFor(id: string | undefined) {
+    request.current?.abort();
+    opening.current?.abort();
+    enter(id);
+    setAnswers([]);
+    setOpeningError(undefined);
+  }
+
+  /** Show the Conversation's Answers as they were shown, for the next question to continue it. */
+  async function open(id: string) {
+    // The researcher is in it already, maybe while an Answer is being written.
+    if (id === current.current) return;
+    leaveFor(id);
+    const controller = new AbortController();
+    opening.current = controller;
+    let saved: SavedAnswer[];
+    try {
+      saved = await getConversation(id, controller.signal);
+    } catch (error) {
+      if (controller.signal.aborted) return;
+      // As when it was deleted elsewhere: the next question starts a new one.
+      enter(undefined);
+      setOpeningError(
+        messageOf(error, "The Conversation could not be opened."),
+      );
+      return;
+    }
+    const shown: Answer[] = saved.map((answer) => ({
+      id: numbered.current++,
+      question: answer.question,
+      searchQuery: answer.search_query,
+      text: answer.text,
+      sources: answer.sources,
+      state: "done",
+    }));
+    // Before any the researcher asked for while it opened.
+    setAnswers((since) => [...shown, ...since]);
+  }
+
+  /** Leave the Conversation for a new one, which the next question starts. */
+  function startNew() {
+    leaveFor(undefined);
+  }
+
+  /** The Conversation was deleted: the researcher, when in it, is left in a new one, as it can no longer be continued. */
+  function forget(id: string) {
+    if (id === current.current) startNew();
+  }
+
+  const writing = answers.some((answer) => answer.state === "writing");
+
+  return {
+    conversationId,
+    answers,
+    openingError,
+    writing,
+    ask,
+    stop,
+    open,
+    startNew,
+    forget,
+  };
+}

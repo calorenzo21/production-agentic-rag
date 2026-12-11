@@ -1,8 +1,8 @@
 "use client";
 
-import { useRef, useState } from "react";
-import { useAnswers } from "@/lib/use-answers";
-import { useFollow } from "@/lib/use-follow";
+import { type Ref, type UIEvent, useRef, useState } from "react";
+import type { Question } from "@/lib/api";
+import type { Answer } from "@/lib/use-conversation";
 import { AnswerView } from "./answer-view";
 import { Composer } from "./composer";
 import { CuratorAvatar } from "./curator-avatar";
@@ -10,10 +10,29 @@ import { ExampleQuestions } from "./example-questions";
 import { Glow } from "./glow";
 
 /** The Conversation the researcher is in, with where they ask its next question. */
-export function ConversationPanel() {
-  const { answers, writing, ask, stop } = useAnswers();
-  // The newest text stays in view as it arrives, until the researcher scrolls up to read, and again once they ask.
-  const { pane, onScroll, follow } = useFollow<HTMLElement>(answers);
+export function ConversationPanel({
+  answers,
+  isNew,
+  openingError,
+  writing,
+  pane,
+  onScroll,
+  onAsk,
+  onStop,
+}: {
+  answers: Answer[];
+  /** Whether the Conversation is a new one, which its first question starts. */
+  isNew: boolean;
+  /** Why the Conversation the researcher chose could not be opened, when it could not. */
+  openingError?: string;
+  /** Whether an Answer is being written, during which no other question is sent. */
+  writing: boolean;
+  /** The pane the Answers scroll in. */
+  pane: Ref<HTMLElement>;
+  onScroll: (event: UIEvent<HTMLElement>) => void;
+  onAsk: (question: Question) => void;
+  onStop: () => void;
+}) {
   const [query, setQuery] = useState("");
   const questionBox = useRef<HTMLTextAreaElement>(null);
 
@@ -38,7 +57,18 @@ export function ConversationPanel() {
             What would you like to know about the Papers?
           </p>
         </div>
-        {answers.length === 0 && (
+        {openingError && (
+          <div className="flex items-start gap-4">
+            <CuratorAvatar />
+            <p
+              role="alert"
+              className="rounded-3xl rounded-tl-md bg-bubble px-6 py-4 text-sm leading-relaxed text-[#f4b39b]"
+            >
+              {openingError}
+            </p>
+          </div>
+        )}
+        {isNew && answers.length === 0 && (
           <ExampleQuestions
             onChoose={(example) => {
               setQuery(example);
@@ -56,11 +86,8 @@ export function ConversationPanel() {
           onQueryChange={setQuery}
           questionRef={questionBox}
           writing={writing}
-          onAsk={(question) => {
-            follow();
-            ask(question);
-          }}
-          onStop={stop}
+          onAsk={onAsk}
+          onStop={onStop}
         />
       </div>
     </main>

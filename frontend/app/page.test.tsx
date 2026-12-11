@@ -7,7 +7,12 @@ import {
 } from "@testing-library/react";
 import userEvent, { type UserEvent } from "@testing-library/user-event";
 import { expect, test } from "vitest";
-import { FakeStream, fakeApi } from "@/test/fake-api";
+import {
+  type FakeConversation,
+  FakeStream,
+  fakeApi,
+  startedConversationId,
+} from "@/test/fake-api";
 import Page from "./page";
 
 async function ask(user: UserEvent, question: string) {
@@ -46,6 +51,83 @@ const gpt3 = {
 
 function theAnswer() {
   return screen.findByRole("article", { name: "Answer" });
+}
+
+/** Two Answers, the second to a follow-up searched by the standalone question it was rewritten into. */
+const aboutTransformers: FakeConversation = {
+  id: "5b7e2c1a-8d3f-4a6b-9c0e-1f2a3b4c5d6e",
+  answers: [
+    {
+      question: "What are transformers?",
+      search_query: "What are transformers?",
+      text: "Transformers replace recurrence with **attention** [arXiv:1706.03762].",
+      sources: [attention],
+    },
+    {
+      question: "And what came after them?",
+      search_query: "What models came after the Transformer?",
+      text: "BERT pre-trains their encoder [arXiv:1810.04805], and T5 casts every task as text [arXiv:1910.10683].",
+      sources: [bert, t5],
+    },
+  ],
+};
+const aboutFewShot: FakeConversation = {
+  id: "9d4f6a2b-3c1e-4b7a-8e5d-0a1b2c3d4e5f",
+  answers: [
+    {
+      question: "Can a language model learn from a few examples?",
+      search_query: "Can a language model learn from a few examples?",
+      text: "GPT-3 does, from examples in its prompt [arXiv:2005.14165].",
+      sources: [gpt3],
+    },
+  ],
+};
+
+function conversationList() {
+  return screen.getByRole("complementary", { name: "Conversations" });
+}
+
+/** The names of the Conversations listed, in order. */
+function listedConversations() {
+  const list = within(conversationList()).queryByRole("list");
+  return list
+    ? within(list)
+        .getAllByRole("button", { name: (name) => !name.startsWith("Delete") })
+        .map((conversation) => conversation.textContent)
+    : [];
+}
+
+/** Open the Conversation the list names so. */
+async function openConversation(user: UserEvent, name: string) {
+  await user.click(
+    await within(conversationList()).findByRole("button", { name }),
+  );
+}
+
+function theAnswers() {
+  return within(screen.getByRole("region", { name: "Answers" }));
+}
+
+/** Wait until the Conversation shows so many Answers, as once it is opened. */
+function untilShown(count: number) {
+  return waitFor(() =>
+    expect(
+      theAnswers().getAllByRole("article", { name: "Answer" }),
+    ).toHaveLength(count),
+  );
+}
+
+/** The Answer's Sources, each as its title and the link to its PDF. */
+function sourcesOf(answer: HTMLElement) {
+  const sources = within(answer).getByRole("list", { name: "Sources" });
+  return within(sources)
+    .getAllByRole("link")
+    .map((link) => [link.textContent, link.getAttribute("href")]);
+}
+
+/** Wait until the Answer being written is complete, when Send takes Stop's place again. */
+function untilWritten() {
+  return screen.findByRole("button", { name: "Send" });
 }
 
 async function modelSelector() {
@@ -542,4 +624,348 @@ test("an Answer whose stream ends before it is complete shows that it failed", a
     "What is BERT?",
   );
   expect(canSend()).toBe(true);
+});
+
+test("a follow-up is sent with the Conversation's conversation_id", async () => {
+  const first = new FakeStream();
+  const followUp = new FakeStream();
+  fakeApi({ stream: [first, followUp] });
+  const user = userEvent.setup();
+  render(<Page />);
+
+  await ask(user, "What are transformers?");
+  first.answer("Transformers are a neural network architecture.", [attention]);
+  await untilWritten();
+  await ask(user, "And what are their limitations?");
+
+  await waitFor(() =>
+    expect(followUp.questions).toEqual([
+      expect.objectContaining({
+        query: "And what are their limitations?",
+        conversation_id: startedConversationId,
+      }),
+    ]),
+  );
+});
+
+test("starting a new Conversation sends the next question without a conversation_id", async () => {
+  const first = new FakeStream();
+  const next = new FakeStream();
+  fakeApi({ stream: [first, next] });
+  const user = userEvent.setup();
+  render(<Page />);
+
+  await ask(user, "What are transformers?");
+  first.answer("Transformers are a neural network architecture.", [attention]);
+  await untilWritten();
+  await user.click(screen.getByRole("button", { name: "New Conversation" }));
+
+  expect(
+    screen.queryByRole("article", { name: "Answer" }),
+  ).not.toBeInTheDocument();
+  await ask(user, "How do convolutional neural networks work?");
+  await waitFor(() => expect(next.questions).toHaveLength(1));
+  expect(next.questions[0]).not.toHaveProperty("conversation_id");
+});
+
+test("the list shows the Conversations the API returns, named by their first question", async () => {
+  fakeApi({ conversations: [aboutFewShot, aboutTransformers] });
+
+  render(<Page />);
+
+  await waitFor(() =>
+    expect(listedConversations()).toEqual([
+      "Can a language model learn from a few examples?",
+      "What are transformers?",
+    ]),
+  );
+});
+
+test("the list updates when an Answer completes", async () => {
+  const stream = new FakeStream();
+  const held = fakeApi({ stream, conversations: [aboutTransformers] });
+  const user = userEvent.setup();
+  render(<Page />);
+
+  await waitFor(() =>
+    expect(listedConversations()).toEqual(["What are transformers?"]),
+  );
+  await ask(user, "Can a language model learn from a few examples?");
+  stream.start([gpt3]);
+  stream.write("GPT-3 does, from examples in its prompt.");
+  await within(await theAnswer()).findByText(
+    "GPT-3 does, from examples in its prompt.",
+  );
+  // The API saves the Answer, in the Conversation the question starts, before its final event.
+  held.unshift(aboutFewShot);
+  stream.finish();
+
+  await waitFor(() =>
+    expect(listedConversations()).toEqual([
+      "Can a language model learn from a few examples?",
+      "What are transformers?",
+    ]),
+  );
+});
+
+test("opening a Conversation shows its Answers with their questions and Sources, each [arXiv:id] linked", async () => {
+  fakeApi({ conversations: [aboutFewShot, aboutTransformers] });
+  const user = userEvent.setup();
+  render(<Page />);
+
+  await openConversation(user, "What are transformers?");
+
+  await untilShown(2);
+  const [first, second] = theAnswers().getAllByRole("article", {
+    name: "Answer",
+  });
+  expect(theAnswers().getByText("What are transformers?")).toBeInTheDocument();
+  expect(
+    theAnswers().getByText("And what came after them?"),
+  ).toBeInTheDocument();
+  expect(first).toContainHTML("<strong>attention</strong>");
+  expect(
+    within(first).getByRole("link", { name: "[arXiv:1706.03762]" }),
+  ).toHaveAttribute("href", "https://arxiv.org/pdf/1706.03762v7");
+  expect(sourcesOf(first)).toEqual([
+    ["Attention Is All You Need", "https://arxiv.org/pdf/1706.03762v7"],
+  ]);
+  expect(sourcesOf(second)).toEqual([
+    [
+      "BERT: Pre-training of Deep Bidirectional Transformers for Language Understanding",
+      "https://arxiv.org/pdf/1810.04805v2",
+    ],
+    [
+      "Exploring the Limits of Transfer Learning with a Unified Text-to-Text Transformer",
+      "https://arxiv.org/pdf/1910.10683v4",
+    ],
+  ]);
+});
+
+test("asking in an opened Conversation continues it", async () => {
+  const stream = new FakeStream();
+  fakeApi({ stream, conversations: [aboutFewShot, aboutTransformers] });
+  const user = userEvent.setup();
+  render(<Page />);
+
+  await openConversation(user, "What are transformers?");
+  await untilShown(2);
+  await ask(user, "Which of them is the largest?");
+
+  await waitFor(() =>
+    expect(stream.questions).toEqual([
+      expect.objectContaining({
+        query: "Which of them is the largest?",
+        conversation_id: aboutTransformers.id,
+      }),
+    ]),
+  );
+});
+
+test("deleting a Conversation deletes it in the API and removes it from the list", async () => {
+  const held = fakeApi({ conversations: [aboutFewShot, aboutTransformers] });
+  const user = userEvent.setup();
+  render(<Page />);
+
+  await user.click(
+    await within(conversationList()).findByRole("button", {
+      name: "Delete “What are transformers?”",
+    }),
+  );
+
+  await waitFor(() =>
+    expect(listedConversations()).toEqual([
+      "Can a language model learn from a few examples?",
+    ]),
+  );
+  expect(held).toEqual([aboutFewShot]);
+});
+
+test("deleting the open Conversation leaves it, and the next question starts a new one", async () => {
+  const stream = new FakeStream();
+  fakeApi({ stream, conversations: [aboutTransformers] });
+  const user = userEvent.setup();
+  render(<Page />);
+
+  await openConversation(user, "What are transformers?");
+  await untilShown(2);
+  await user.click(
+    within(conversationList()).getByRole("button", {
+      name: "Delete “What are transformers?”",
+    }),
+  );
+
+  await waitFor(() =>
+    expect(
+      theAnswers().queryByRole("article", { name: "Answer" }),
+    ).not.toBeInTheDocument(),
+  );
+  await ask(user, "What is BERT?");
+  await waitFor(() => expect(stream.questions).toHaveLength(1));
+  expect(stream.questions[0]).not.toHaveProperty("conversation_id");
+});
+
+test("opening a Conversation deleted elsewhere shows the API's message, and the next question starts a new one", async () => {
+  const stream = new FakeStream();
+  const held = fakeApi({ stream, conversations: [aboutTransformers] });
+  const user = userEvent.setup();
+  render(<Page />);
+
+  await waitFor(() =>
+    expect(listedConversations()).toEqual(["What are transformers?"]),
+  );
+  held.splice(0);
+  await openConversation(user, "What are transformers?");
+
+  expect(await theAnswers().findByRole("alert")).toHaveTextContent(
+    "Conversation not found",
+  );
+  await ask(user, "What is BERT?");
+  await waitFor(() => expect(stream.questions).toHaveLength(1));
+  expect(stream.questions[0]).not.toHaveProperty("conversation_id");
+});
+
+test("a follow-up in a Conversation deleted elsewhere shows the API's message", async () => {
+  fakeApi({
+    stream: { status: 404, detail: "Conversation not found" },
+    conversations: [aboutTransformers],
+  });
+  const user = userEvent.setup();
+  render(<Page />);
+
+  await openConversation(user, "What are transformers?");
+  await untilShown(2);
+  await ask(user, "Which of them is the largest?");
+
+  const followUp = theAnswers().getAllByRole("article", { name: "Answer" })[2];
+  expect(await within(followUp).findByRole("alert")).toHaveTextContent(
+    "Conversation not found",
+  );
+});
+
+test("a stopped first question leaves no Conversation, so the next question starts one", async () => {
+  const first = new FakeStream();
+  const next = new FakeStream();
+  fakeApi({ stream: [first, next] });
+  const user = userEvent.setup();
+  render(<Page />);
+
+  await ask(user, "What are transformers?");
+  first.start([attention]);
+  first.write("Transformers are");
+  await within(await theAnswer()).findByText("Transformers are");
+  await user.click(screen.getByRole("button", { name: "Stop" }));
+  await ask(user, "What are transformers?");
+
+  await waitFor(() => expect(next.questions).toHaveLength(1));
+  expect(next.questions[0]).not.toHaveProperty("conversation_id");
+});
+
+test("a follow-up to an Answer for which nothing was found continues its Conversation", async () => {
+  const first = new FakeStream();
+  const followUp = new FakeStream();
+  fakeApi({ stream: [first, followUp] });
+  const user = userEvent.setup();
+  render(<Page />);
+
+  await ask(user, "What are quantum transformers?");
+  first.nothingFound();
+  await untilWritten();
+  await ask(user, "And classical ones?");
+
+  await waitFor(() =>
+    expect(followUp.questions).toEqual([
+      expect.objectContaining({ conversation_id: startedConversationId }),
+    ]),
+  );
+});
+
+test("an opened Conversation shows the standalone question a follow-up was searched with", async () => {
+  fakeApi({ conversations: [aboutTransformers] });
+  const user = userEvent.setup();
+  render(<Page />);
+
+  await openConversation(user, "What are transformers?");
+
+  expect(
+    await theAnswers().findByText(
+      "Searched as: What models came after the Transformer?",
+    ),
+  ).toBeInTheDocument();
+  // The first question, searched as written.
+  expect(theAnswers().getAllByText(/^Searched as/)).toHaveLength(1);
+});
+
+test("a follow-up shows the standalone question it was searched with", async () => {
+  const first = new FakeStream();
+  const followUp = new FakeStream();
+  fakeApi({ stream: [first, followUp] });
+  const user = userEvent.setup();
+  render(<Page />);
+
+  await ask(user, "What are transformers?");
+  first.answer("Transformers are a neural network architecture.", [attention]);
+  await untilWritten();
+  await ask(user, "And their limitations?");
+  followUp.answer(
+    "Attention costs grow with the square of the length.",
+    [attention],
+    "What are the limitations of transformers?",
+  );
+
+  expect(
+    await theAnswers().findByText(
+      "Searched as: What are the limitations of transformers?",
+    ),
+  ).toBeInTheDocument();
+  expect(theAnswers().getAllByText(/^Searched as/)).toHaveLength(1);
+});
+
+test("opening another Conversation while an Answer is being written cancels it", async () => {
+  const stream = new FakeStream();
+  fakeApi({ stream, conversations: [aboutTransformers] });
+  const user = userEvent.setup();
+  render(<Page />);
+
+  await ask(user, "What is BERT?");
+  stream.start([bert]);
+  stream.write("BERT is");
+  await within(await theAnswer()).findByText("BERT is");
+  await openConversation(user, "What are transformers?");
+
+  expect(stream.cancelled).toBe(true);
+  await untilShown(2);
+  expect(theAnswers().queryByText("What is BERT?")).not.toBeInTheDocument();
+});
+
+test("when the API cannot list the Conversations, the list shows its message", async () => {
+  fakeApi({
+    conversations: { status: 500, detail: "Failed to list Conversations" },
+  });
+
+  render(<Page />);
+
+  expect(
+    await within(conversationList()).findByRole("alert"),
+  ).toHaveTextContent("Failed to list Conversations");
+});
+
+test("opening the Conversation the researcher is in leaves its Answer being written", async () => {
+  const stream = new FakeStream();
+  fakeApi({ stream, conversations: [aboutTransformers] });
+  const user = userEvent.setup();
+  render(<Page />);
+
+  await openConversation(user, "What are transformers?");
+  await untilShown(2);
+  await ask(user, "Which of them is the largest?");
+  stream.start([t5]);
+  stream.write("T5 is");
+  await theAnswers().findByText("T5 is");
+  await openConversation(user, "What are transformers?");
+
+  expect(stream.cancelled).toBe(false);
+  expect(theAnswers().getAllByRole("article", { name: "Answer" })).toHaveLength(
+    3,
+  );
 });
