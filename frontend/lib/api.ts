@@ -1,7 +1,20 @@
 /** The API, reached through the interface's own server, which forwards /api/v1/* to it. */
 
 /** A failure the API told of, with its fixed message, which the researcher is shown. */
-export class ApiError extends Error {}
+export class ApiError extends Error {
+  /** The HTTP status the API answered with. */
+  readonly status: number;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.status = status;
+  }
+}
+
+/** Whether the failure is the API's 404 for a Conversation it does not hold, as one deleted elsewhere. */
+export function isConversationGone(error: unknown) {
+  return error instanceof ApiError && error.status === 404;
+}
 
 export interface ModelList {
   /** OLLAMA_MODEL, which Ollama may not have. */
@@ -12,7 +25,7 @@ export interface ModelList {
 
 export async function getModels(signal?: AbortSignal): Promise<ModelList> {
   const response = await fetch("/api/v1/models", { signal });
-  if (!response.ok) throw new ApiError(await detail(response));
+  if (!response.ok) throw await failure(response);
   return response.json();
 }
 
@@ -34,22 +47,39 @@ export interface Question {
   use_hybrid: boolean;
   /** The Categories whose Chunks the Answer may be written from. Without them, those of every Category. */
   categories?: string[];
+  /** The Conversation the question continues. Without one, it starts a new Conversation. */
+  conversation_id?: string;
+}
+
+/**
+ * Where the question stands in its Conversation, as the first event of /stream reports it: the Conversation it belongs
+ * to, and the question the Search used, rewritten with that Conversation's history when it is a follow-up.
+ */
+interface InConversation {
+  /** The question the Search used: for a follow-up, the standalone question it was rewritten into. */
+  search_query: string;
+  /**
+   * The Conversation the question continues, or the one it starts, which exists only once the Answer is saved, so that a
+   * stopped or failed first question leaves no Conversation.
+   */
+  conversation_id: string;
 }
 
 /**
  * An event of /stream: the Sources first, then each piece of the Answer's text, then the whole Answer once it is saved,
- * or an error with the API's fixed message.
+ * or an error with the API's fixed message. When no Chunk matches, a single final event carries what the first would.
  */
 export type AnswerEvent =
-  | { sources: Source[] }
+  | ({ sources: Source[] } & InConversation)
   | { chunk: string }
-  | { answer: string; done: true }
+  | ({ answer: string; done: true } & Partial<InConversation>)
   | { error: string };
 
 /**
  * The question's Answer, as /stream delivers it, event by event.
  *
- * @throws ApiError when the API fails before the Answer starts, as with a 503 or a 422
+ * @throws ApiError when the API fails before the Answer starts, as with a 503 or a 422, or a 404 for a Conversation it
+ *   does not hold
  */
 export async function* streamAnswer(
   question: Question,
@@ -61,7 +91,7 @@ export async function* streamAnswer(
     body: JSON.stringify(question),
     signal,
   });
-  if (!response.ok) throw new ApiError(await detail(response));
+  if (!response.ok) throw await failure(response);
   // EventSource cannot send a POST, so the server-sent events are read here, as the network delivers them: an event can
   // arrive in pieces, and several in one.
   const reader = response
@@ -79,6 +109,78 @@ export async function* streamAnswer(
       yield JSON.parse(event.replace(/^data: /, ""));
     }
   }
+}
+
+/** A Conversation as the list shows it, without its Answers. */
+export interface ConversationSummary {
+  /** The conversation_id a question gives to continue it. */
+  id: string;
+  /** Its first question, as written, as Conversations have no titles of their own. */
+  name: string;
+  /** When its last Answer was saved, in ISO 8601. */
+  last_answer_saved_at: string;
+}
+
+/** The Conversations the API holds, the one whose last Answer is newest first, as many as it lists at once. */
+export async function listConversations(
+  signal?: AbortSignal,
+): Promise<ConversationSummary[]> {
+  const response = await fetch("/api/v1/conversations?limit=100", { signal });
+  if (!response.ok) throw await failure(response);
+  return (await response.json()).conversations;
+}
+
+/** An Answer as its Conversation holds it, with the question it replies to. */
+export interface SavedAnswer {
+  /** The question, as the researcher wrote it. */
+  question: string;
+  /** The question the Search used: for a follow-up, the standalone question it was rewritten into. */
+  search_query: string;
+  text: string;
+  /** Its Sources as they were shown. */
+  sources: Source[];
+}
+
+/**
+ * The Conversation's Answers, in order.
+ *
+ * @throws ApiError when the API cannot return them, as with a 404 for a Conversation that does not exist
+ */
+export async function getConversation(
+  id: string,
+  signal?: AbortSignal,
+): Promise<SavedAnswer[]> {
+  const response = await fetch(
+    `/api/v1/conversations/${encodeURIComponent(id)}`,
+    { signal },
+  );
+  if (!response.ok) throw await failure(response);
+  return (await response.json()).answers;
+}
+
+/**
+ * Delete the Conversation with its Answers. One the API no longer holds, as one deleted elsewhere, is gone all the same.
+ *
+ * @throws ApiError when the API cannot delete it
+ */
+export async function deleteConversation(id: string): Promise<void> {
+  const response = await fetch(
+    `/api/v1/conversations/${encodeURIComponent(id)}`,
+    { method: "DELETE" },
+  );
+  if (!response.ok && response.status !== 404) {
+    throw await failure(response);
+  }
+}
+
+/** The API's fixed message for the failure, when the API told why, or the message given otherwise. */
+export function messageOf(error: unknown, otherwise: string) {
+  return error instanceof ApiError ? error.message : otherwise;
+}
+
+/** The API's failure, with its fixed message. */
+async function failure(response: Response) {
+  return new ApiError(await detail(response), response.status);
 }
 
 /** The API's fixed message for a failure, which FastAPI sends as the detail. */

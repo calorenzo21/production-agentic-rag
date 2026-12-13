@@ -1,11 +1,14 @@
 import { vi } from "vitest";
-import type { ModelList, Source } from "@/lib/api";
+import type { ModelList, SavedAnswer, Source } from "@/lib/api";
 
 /** What the API returns when it fails, with its fixed message. */
 export interface Failure {
   status: number;
   detail: string;
 }
+
+/** The id the API gives the Conversation that a question without a conversation_id starts. */
+export const startedConversationId = "0c7f3e2a-5b1d-4f8e-9a6c-2d4b8e1f7a90";
 
 /**
  * An Answer as /stream delivers it, event by event, when the test writes them. The events are those of the API: the
@@ -32,14 +35,16 @@ export class FakeStream {
     });
   }
 
-  /** The first event, with the Sources. */
-  start(sources: Source[] = []) {
+  /**
+   * The first event, with the Sources, the question the Search used, the question as written unless the test gives the
+   * standalone question it was rewritten into, and the Conversation's id.
+   */
+  start(sources: Source[] = [], searchQuery?: string) {
     this.send({
       sources,
       chunks_used: sources.length,
       search_mode: "hybrid",
-      search_query: this.questions.at(-1)?.query,
-      conversation_id: "0c7f3e2a-5b1d-4f8e-9a6c-2d4b8e1f7a90",
+      ...this.conversation(searchQuery),
     });
   }
 
@@ -60,11 +65,22 @@ export class FakeStream {
   }
 
   /** A whole Answer, from its Sources to its final event, in a single read, as a short one may arrive. */
-  answer(text: string, sources: Source[] = []) {
+  answer(text: string, sources: Source[] = [], searchQuery?: string) {
     this.together = [];
-    this.start(sources);
+    this.start(sources, searchQuery);
     this.write(text);
     this.finish();
+  }
+
+  /** The single event of an Answer for which no Chunk matched, which is final and starts or continues its Conversation too. */
+  nothingFound() {
+    this.send({
+      answer: "No relevant information found.",
+      sources: [],
+      done: true,
+      ...this.conversation(),
+    });
+    this.controller.close();
   }
 
   /** The end of the stream, before the Answer is complete. */
@@ -91,6 +107,15 @@ export class FakeStream {
     });
   }
 
+  /** The question the Search used and the Conversation the question starts or continues, as the API reports them. */
+  private conversation(searchQuery?: string) {
+    const question = this.questions.at(-1);
+    return {
+      search_query: searchQuery ?? question?.query,
+      conversation_id: question?.conversation_id ?? startedConversationId,
+    };
+  }
+
   /** A server-sent event, in two reads split within it, as the network may deliver it. */
   private send(data: Record<string, unknown>) {
     const event = `data: ${JSON.stringify(data)}\n\n`;
@@ -109,17 +134,31 @@ const someModels: ModelList = {
   models: ["llama3.2:1b", "qwen2.5:7b"],
 };
 
+/** A Conversation the API holds, with its Answers in order, from which its listing comes. */
+export interface FakeConversation {
+  id: string;
+  answers: SavedAnswer[];
+}
+
+const notFound = { status: 404, detail: "Conversation not found" };
+
 /**
  * The API at the browser's HTTP edge: fetch answers what the API would, from what the test chooses, so the page runs
- * without the stack.
+ * without the stack. Each question sent to /stream gets the next of the streams, in order.
+ *
+ * @returns the Conversations the API holds, the most recently active first, which the test can change as the API would
  */
 export function fakeApi({
   models = someModels,
-  stream,
+  stream = [],
+  conversations = [],
 }: {
   models?: ModelList | Failure;
-  stream?: FakeStream | Failure;
+  stream?: FakeStream | Failure | (FakeStream | Failure)[];
+  conversations?: FakeConversation[] | Failure;
 }) {
+  const streams = Array.isArray(stream) ? [...stream] : [stream];
+  const held = Array.isArray(conversations) ? [...conversations] : [];
   vi.stubGlobal(
     "fetch",
     async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -131,17 +170,67 @@ export function fakeApi({
         init,
       );
       const path = new URL(request.url).pathname;
+      const id = path.match(/^\/api\/v1\/conversations\/([^/]+)$/)?.[1];
+      const conversation = held.find((c) => c.id === id);
       if (request.method === "GET" && path === "/api/v1/models") {
         return reply(models);
       }
-      if (request.method === "POST" && path === "/api/v1/stream" && stream) {
-        return stream instanceof FakeStream
-          ? stream.respond(await request.json(), init?.signal)
-          : reply(stream);
+      if (request.method === "GET" && path === "/api/v1/conversations") {
+        return Array.isArray(conversations)
+          ? Response.json({
+              conversations: held.map(listed),
+              total: held.length,
+            })
+          : reply(conversations);
+      }
+      if (request.method === "GET" && id) {
+        return reply(conversation ? opened(conversation) : notFound);
+      }
+      if (request.method === "DELETE" && id) {
+        if (!conversation) return reply(notFound);
+        held.splice(held.indexOf(conversation), 1);
+        return new Response(null, { status: 204 });
+      }
+      const next = streams.shift();
+      if (request.method === "POST" && path === "/api/v1/stream" && next) {
+        return next instanceof FakeStream
+          ? next.respond(await request.json(), init?.signal)
+          : reply(next);
       }
       return Response.json({ detail: "Not Found" }, { status: 404 });
     },
   );
+  return held;
+}
+
+const startedAt = "2026-12-11T10:00:00Z";
+const savedAt = "2026-12-11T10:05:00Z";
+
+/** The Conversation as GET /api/v1/conversations lists it, named by its first question. */
+function listed({ id, answers }: FakeConversation) {
+  return {
+    id,
+    name: answers[0].question,
+    started_at: startedAt,
+    last_answer_saved_at: savedAt,
+  };
+}
+
+/** The Conversation as GET /api/v1/conversations/{id} returns it, each Answer with what it was written with. */
+function opened({ id, answers }: FakeConversation) {
+  return {
+    id,
+    started_at: startedAt,
+    answers: answers.map((answer) => ({
+      ...answer,
+      model: "llama3.2:1b",
+      top_k: 3,
+      use_hybrid: true,
+      categories: null,
+      search_mode: "hybrid",
+      saved_at: savedAt,
+    })),
+  };
 }
 
 /** The API's JSON, or its failure with its fixed message. */

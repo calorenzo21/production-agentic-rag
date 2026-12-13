@@ -1,4 +1,4 @@
-import type { Answer } from "@/lib/use-answers";
+import type { Answer } from "@/lib/use-conversation";
 import { AnswerText } from "./answer-text";
 import { CopyButton } from "./copy-button";
 import { CuratorAvatar } from "./curator-avatar";
@@ -15,6 +15,13 @@ export function AnswerView({ answer }: { answer: Answer }) {
         </p>
         <ResearcherAvatar />
       </div>
+      {/* Why a follow-up found these Sources: it was searched as a question of its own. */}
+      {answer.searchQuery !== undefined &&
+        answer.searchQuery !== answer.question && (
+          <p className="-mt-4 mr-16 ml-auto max-w-[min(42rem,80%)] text-right text-xs leading-relaxed text-white/45">
+            Searched as: {answer.searchQuery}
+          </p>
+        )}
       <article
         aria-label="Answer"
         aria-busy={answer.state === "writing"}
