@@ -314,7 +314,8 @@ async def test_a_question_without_a_conversation_starts_one_whose_id_comes_back_
 
     first = (await client.post(ASK, json={"query": "attention"})).json()
     follow_up = (await client.post(ASK, json={"query": "attention", "conversation_id": first["conversation_id"]})).json()
-    another = (await client.post(ASK, json={"query": "attention"})).json()
+    # Another question, as the same would be answered from the cache, without a model.
+    another = (await client.post(ASK, json={"query": "transformers"})).json()
 
     assert follow_up["conversation_id"] == first["conversation_id"] != another["conversation_id"]
     # The follow-up is rewritten, then its Answer written, with the first question and its Answer, and the other
