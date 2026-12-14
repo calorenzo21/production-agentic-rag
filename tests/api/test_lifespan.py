@@ -63,11 +63,14 @@ async def test_the_api_keeps_its_redis_client_open_while_it_runs_and_closes_it_w
 async def test_a_trace_still_pending_when_the_api_stops_reaches_langfuse(
     database: BaseDatabase, opensearch: OpenSearch, redis: Redis, tracing: FakeLangfuse
 ) -> None:
-    async with LifespanManager(app):
-        # Nothing traces a question yet, so the trace is started with the API's tracer itself.
-        with app.state.langfuse_tracer.trace_rag_request(query="What is attention?"):
-            pass
-        # The SDK sends what it holds once a second by default, from its own thread, so the trace is still pending.
-        assert tracing.traces == []
+    # So that what the SDK sends while the question is answered, from its own thread, has not reached Langfuse by the time
+    # it is, as the question takes far less than half a second.
+    tracing.answers_after(seconds=0.5)
+
+    async with LifespanManager(app) as manager:
+        async with AsyncClient(transport=ASGITransport(app=manager.app), base_url="http://test") as client:
+            response = await client.post("/api/v1/ask", json={"query": "What is attention?"})
+        # The question's trace is still pending: the request flushed nothing, which would have waited for Langfuse.
+        assert (response.status_code, tracing.traces) == (200, [])
 
     assert [trace.input for trace in tracing.traces] == [{"query": "What is attention?"}]

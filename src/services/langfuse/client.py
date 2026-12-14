@@ -67,6 +67,9 @@ class LangfuseTracer:
             yield None
             return
 
+        # Unlike the course's, the trace is yielded outside the try, which catches the failures of its creation alone.
+        # The course's catches any exception raised inside the traced request too, an HTTPException included, then
+        # yields again, which Python turns into a RuntimeError, so the client gets a bare 500 (README.md).
         try:
             # Create a trace using v2 API
             trace = self.client.trace(
@@ -76,10 +79,10 @@ class LangfuseTracer:
                 user_id=user_id,
                 session_id=session_id,
             )
-            yield trace
         except Exception as e:
             logger.error(f"Error creating Langfuse trace: {e}")
-            yield None
+            trace = None
+        yield trace
 
     def create_span(
         self,
@@ -117,7 +120,8 @@ class LangfuseTracer:
         trace: Any,
         name: str,
         model: str,
-        input_data: dict[str, Any] | None = None,
+        # Any JSON, such as a chat's messages, which the SDK sends as they are.
+        input_data: Any | None = None,
         output: str | None = None,
         metadata: dict[str, Any] | None = None,
         usage: dict[str, Any] | None = None,
@@ -161,6 +165,7 @@ class LangfuseTracer:
         metadata: dict[str, Any] | None = None,
         level: str | None = None,
         status_message: str | None = None,
+        usage: dict[str, Any] | None = None,
     ) -> None:
         """
         Update a span with output or additional metadata.
@@ -170,6 +175,7 @@ class LangfuseTracer:
         :param metadata: Additional metadata
         :param level: Log level (DEBUG, INFO, WARNING, ERROR)
         :param status_message: Status message
+        :param usage: A generation's token usage, which the course's never records (README.md)
         """
         if not span:
             return
@@ -185,6 +191,8 @@ class LangfuseTracer:
                 span.update(level=level)
             if status_message:
                 span.update(status_message=status_message)
+            if usage:
+                span.update(usage=usage)
         except Exception as e:
             logger.error(f"Error updating span: {e}")
 

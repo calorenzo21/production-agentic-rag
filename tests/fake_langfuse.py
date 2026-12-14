@@ -3,6 +3,7 @@
 import base64
 import json
 import secrets
+import time
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
@@ -23,10 +24,10 @@ class Failure(Enum):
 
 @dataclass
 class Observation:
-    """A span or a generation, as the events that created and updated it left it."""
+    """A span, a generation or an event, as the events that created and updated it left it."""
 
     id: str
-    # span or generation
+    # span, generation or event
     type: str
     name: str | None = None
     input: Any = None
@@ -41,7 +42,7 @@ class Observation:
 
 @dataclass
 class Trace:
-    """A trace, as the events that created and updated it left it, with its spans and generations in the order created."""
+    """A trace, as the events that created and updated it left it, with its observations in the order created."""
 
     id: str
     name: str | None = None
@@ -78,8 +79,8 @@ class FakeLangfuse:
     """
     Langfuse's public API over HTTP, as the Langfuse v3 server serves the SDK v2. It holds one project, with its keys, for
     which it lists that project through /api/public/projects, which the health check asks for, and receives the SDK's
-    ingestion batches through /api/public/ingestion, recording each trace, span and generation they create or update. It
-    refuses any other keys, as the real one does, and fails every request once the test says so.
+    ingestion batches through /api/public/ingestion, recording each trace, span, generation and event they create or
+    update. It refuses any other keys, as the real one does, and fails every request, or answers it late, once the test says so.
     """
 
     def __init__(self) -> None:
@@ -87,6 +88,8 @@ class FakeLangfuse:
         self.public_key = f"pk-lf-{secrets.token_hex(24)}"
         self.secret_key = f"sk-lf-{secrets.token_hex(24)}"
         self.failure: Failure | None = None
+        # How long it takes to answer each request, in seconds.
+        self.delay = 0.0
         self._traces: dict[str, Trace] = {}
         self._observations: dict[str, Observation] = {}
         self.transport = httpx.MockTransport(self._respond)
@@ -100,7 +103,16 @@ class FakeLangfuse:
         """Fail every request from now on."""
         self.failure = failure
 
+    def answers_after(self, *, seconds: float) -> None:
+        """
+        Answer every request from now on only so many seconds after it is sent, receiving what it holds only then, as a
+        Langfuse under load does.
+        """
+        self.delay = seconds
+
     def _respond(self, request: httpx.Request) -> httpx.Response:
+        # In the thread the SDK sends from, or the health check's worker thread, so that no other request waits.
+        time.sleep(self.delay)
         if self.failure is Failure.DOWN:
             raise httpx.ConnectError("All connection attempts failed", request=request)
         if self.failure is Failure.SERVER_ERROR:
@@ -126,7 +138,7 @@ class FakeLangfuse:
             body = event["body"]
             if kind == "trace":
                 self._record(self._trace(body["id"]), body, TRACE_FIELDS)
-            elif kind in ("span", "generation"):
+            elif kind in ("span", "generation", "event"):
                 observation = self._observations.get(body["id"])
                 if observation is None:
                     observation = self._observations[body["id"]] = Observation(id=body["id"], type=kind)
