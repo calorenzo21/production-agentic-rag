@@ -5,20 +5,19 @@ stored as the Ingestion stores them, then indexed with the indexing module, as t
 """
 
 import asyncio
-import json
 import uuid
 from typing import Any
 
 import pytest
 from httpx import AsyncClient, Response
 from src.db.interfaces.base import BaseDatabase
-from starlette.types import ASGIApp, Message, Scope
+from starlette.types import ASGIApp, Message
 
+from tests.api.streaming import STREAM, events, events_in, leaving_after_the_first_piece, post_scope, researcher_asking
 from tests.fake_ollama import BreakOff, FakeOllama
 from tests.fake_ollama import Failure as OllamaFailure
 from tests.papers import content, hold_and_index, paper, words
 
-STREAM = "/api/v1/stream"
 ASK = "/api/v1/ask"
 # A question asked by words alone, so that the Chunks it matches come back in the order of their BM25 scores.
 BY_WORDS_ALONE = {"use_hybrid": False}
@@ -33,77 +32,6 @@ CONVERSATION_NOT_FOUND = {"detail": "Conversation not found"}
 # The Answer when no Chunk matches, which no model writes, the course's /ask's, where the course's /stream says "No relevant
 # information found."
 NO_CHUNK_ANSWER = "I couldn't find any relevant information in the papers to answer your question."
-
-
-def post_scope(path: str) -> Scope:
-    """
-    A POST request's scope, as uvicorn builds it. Its ASGI version, 2.3, has a server tell the application that a client
-    disconnected through http.disconnect only.
-    """
-    return {
-        "type": "http",
-        "asgi": {"version": "3.0", "spec_version": "2.3"},
-        "http_version": "1.1",
-        "method": "POST",
-        "scheme": "http",
-        "path": path,
-        "raw_path": path.encode(),
-        "query_string": b"",
-        "root_path": "",
-        "headers": [(b"host", b"test"), (b"content-type", b"application/json")],
-        "client": ("127.0.0.1", 50000),
-        "server": ("test", 80),
-    }
-
-
-def researcher_asking(question: dict[str, Any]) -> asyncio.Queue[Message]:
-    """
-    What the researcher's connection brings the API: the question, then what the test puts after it, such as their
-    disconnection. The test client cannot disconnect midway, as it waits for a response's whole body, so a test that needs
-    the researcher to do something mid-stream drives the API through this.
-    """
-    received: asyncio.Queue[Message] = asyncio.Queue()
-    received.put_nowait({"type": "http.request", "body": json.dumps(question).encode(), "more_body": False})
-    return received
-
-
-def events(response: Response) -> list[dict[str, Any]]:
-    """The events of a server-sent event stream, each the JSON its data holds, in the order they came."""
-    return events_in(response.content)
-
-
-def events_in(body: bytes) -> list[dict[str, Any]]:
-    """The events a part of a server-sent event stream holds, as a message of the response's body, in the order they came."""
-    text = body.decode()
-    sent = text.split("\n\n")
-    # Each event ends with a blank line, so nothing comes after the last.
-    assert sent.pop() == "", text
-    assert all(event.startswith("data: ") for event in sent), text
-    return [json.loads(event.removeprefix("data: ")) for event in sent]
-
-
-async def leaving_after_the_first_piece(api: ASGIApp, question: dict[str, Any]) -> list[dict[str, Any]]:
-    """
-    Ask the question through /stream as a researcher who disconnects once the first piece of text has been sent, and
-    return the events sent until then. Ollama stalls after its first piece, so that the stream is still open.
-    """
-    received = researcher_asking(question)
-    sent: list[dict[str, Any]] = []
-    first_piece_sent = asyncio.Event()
-
-    async def send(message: Message) -> None:
-        if message["type"] == "http.response.body":
-            sent.extend(events_in(message["body"]))
-            if any("chunk" in event for event in sent):
-                first_piece_sent.set()
-
-    asking = asyncio.ensure_future(api(post_scope(STREAM), received.get, send))
-    # Well within the test, as an Ollama that kept generating would stall it.
-    async with asyncio.timeout(5):
-        await first_piece_sent.wait()
-        received.put_nowait({"type": "http.disconnect"})
-        await asking
-    return sent
 
 
 async def test_the_answer_comes_in_the_course_events_with_its_sources_as_papers_in_the_first(
@@ -286,7 +214,8 @@ async def test_a_question_without_a_conversation_starts_one_whose_id_comes_in_th
 
     first, *_ = events(await client.post(STREAM, json={"query": "attention"}))
     follow_up, *_ = events(await client.post(STREAM, json={"query": "attention", "conversation_id": first["conversation_id"]}))
-    another, *_ = events(await client.post(STREAM, json={"query": "attention"}))
+    # Another question, as the same would be answered from the cache, without a model.
+    another, *_ = events(await client.post(STREAM, json={"query": "transformers"}))
 
     assert follow_up["conversation_id"] == first["conversation_id"] != another["conversation_id"]
     # The follow-up is rewritten, then its Answer written, with the first question and its Answer, and the other
