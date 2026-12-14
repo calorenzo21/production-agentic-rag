@@ -255,6 +255,27 @@ def test_the_real_question_asked_again_gets_its_answer_word_for_word_from_the_ca
     assert {**again, "conversation_id": None} == {**real_answer, "conversation_id": None}
 
 
+def test_the_real_question_asked_again_through_stream_gets_its_answer_from_the_cache_in_one_chunk(
+    real_answer: dict, conversations_started: set[str]
+) -> None:
+    # Cached only when searched by words and meaning, as asked, so Jina embedded the question.
+    assert real_answer["search_mode"] == "hybrid", real_answer
+
+    first, *pieces, last = stream({"query": real_answer["query"]})
+
+    conversations_started.add(first["conversation_id"])
+    assert first["conversation_id"] != real_answer["conversation_id"]
+    assert {**first, "conversation_id": None} == {
+        "sources": real_answer["sources"],
+        "chunks_used": real_answer["chunks_used"],
+        "search_mode": real_answer["search_mode"],
+        "search_query": real_answer["search_query"],
+        "conversation_id": None,
+    }
+    # Whole, in one piece, where the native Ollama streams an Answer in many.
+    assert (pieces, last) == ([{"chunk": real_answer["answer"]}], {"answer": real_answer["answer"], "done": True})
+
+
 def test_the_api_names_ollama_model_as_the_default_among_the_models_native_ollama_has_that_can_write_an_answer() -> None:
     model = ollama_model()
 
