@@ -94,7 +94,7 @@ def test_langfuse_publishes_its_web_worker_and_object_storage_alone() -> None:
     }
 
 
-def test_the_api_reaches_the_database_opensearch_redis_and_native_ollama() -> None:
+def test_the_api_reaches_the_database_opensearch_redis_langfuse_and_native_ollama() -> None:
     response = httpx.get("http://localhost:8000/api/v1/health", timeout=10)
 
     assert response.status_code == 200
@@ -105,6 +105,8 @@ def test_the_api_reaches_the_database_opensearch_redis_and_native_ollama() -> No
     assert body["services"]["opensearch"]["status"] == "healthy"
     # Redis only answers a client that sends its password, so this proves the API sends the generated one.
     assert body["services"]["redis"]["status"] == "healthy"
+    # Langfuse refuses any keys but its project's, so this proves the API sends the generated ones, which it was set up with.
+    assert body["services"]["langfuse"]["status"] == "healthy"
     assert body["services"]["ollama"]["status"] == "healthy"
 
 
@@ -438,7 +440,23 @@ def test_the_api_alone_receives_the_redis_settings_with_the_password_from_env() 
     assert receives_the_generated_password
 
 
-# Each of Langfuse's secrets in .env, with the services that use it, all of them Langfuse's.
+def test_the_api_alone_receives_the_langfuse_settings_with_the_keys_from_env() -> None:
+    expected = {name for name in dotenv_values(REPOSITORY / ".env.example") if name.startswith("LANGFUSE__")}
+    environments = {name: environment(service["ID"]) for name, service in services().items()}
+
+    assert expected
+    for name, variables in environments.items():
+        received = {variable for variable in variables if variable.startswith("LANGFUSE__")}
+        # Langfuse's own services included, which receive the keys under their own names.
+        assert received == (expected if name == "api" else set()), name
+    # Compared apart, as the keys are secrets, which a failed assertion on them would print.
+    keys = ("LANGFUSE__PUBLIC_KEY", "LANGFUSE__SECRET_KEY")
+    receives_the_generated_keys = all(environments["api"][key] == ENV[key] for key in keys)
+    assert receives_the_generated_keys
+
+
+# Each of Langfuse's secrets in .env, with the services that use it, all of them Langfuse's but the project's keys, which
+# the API sends traces with.
 LANGFUSE_SECRETS = {
     "LANGFUSE_NEXTAUTH_SECRET": {"langfuse"},
     "LANGFUSE_SALT": {"langfuse", "langfuse-worker"},
@@ -448,13 +466,12 @@ LANGFUSE_SECRETS = {
     "LANGFUSE_REDIS_PASSWORD": {"langfuse", "langfuse-worker", "langfuse-redis"},
     "LANGFUSE_MINIO_SECRET_KEY": {"langfuse", "langfuse-worker", "langfuse-minio"},
     "LANGFUSE_ADMIN_PASSWORD": {"langfuse"},
-    # Langfuse's alone until the API sends it traces.
-    "LANGFUSE__PUBLIC_KEY": {"langfuse"},
-    "LANGFUSE__SECRET_KEY": {"langfuse"},
+    "LANGFUSE__PUBLIC_KEY": {"langfuse", "api"},
+    "LANGFUSE__SECRET_KEY": {"langfuse", "api"},
 }
 
 
-def test_each_langfuse_secret_reaches_only_the_langfuse_services_that_use_it() -> None:
+def test_each_langfuse_secret_reaches_only_the_services_that_use_it() -> None:
     generated = {name for name, value in dotenv_values(REPOSITORY / ".env.example").items() if value == "generated-by-make-setup"}
     assert {name for name in generated if name.startswith("LANGFUSE")} == LANGFUSE_SECRETS.keys()
     environments = {name: environment(service["ID"]) for name, service in services().items()}

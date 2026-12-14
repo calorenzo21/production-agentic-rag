@@ -13,11 +13,13 @@ from src import main
 from src.config import get_settings
 from src.db.interfaces.base import BaseDatabase
 from src.services.embeddings.factory import make_embeddings_service
+from src.services.langfuse.factory import make_langfuse_tracer
 from src.services.ollama.factory import make_ollama_client
 from starlette.types import ASGIApp
 
 from tests.api.hanging_server import HangingServer
 from tests.fake_jina import FakeJina
+from tests.fake_langfuse import FakeLangfuse
 from tests.fake_ollama import FakeOllama
 
 
@@ -49,6 +51,36 @@ def api_reaching_the_fake_ollama(ollama: FakeOllama, monkeypatch: pytest.MonkeyP
     through. In every API test, it passes the fake Ollama's, so that no API test needs Ollama, a model or the network.
     """
     monkeypatch.setattr(main, "make_ollama_client", partial(make_ollama_client, transport=ollama.transport))
+
+
+@pytest.fixture
+def langfuse() -> FakeLangfuse:
+    """Langfuse, faked at its HTTP edge, which the API's tracer reaches through the fake's transport."""
+    return FakeLangfuse()
+
+
+@pytest.fixture(autouse=True)
+def api_reaching_the_fake_langfuse(langfuse: FakeLangfuse, monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    The API builds its tracer at startup with the factory, which takes the transport the SDK reaches Langfuse through. In
+    every API test, it passes the fake Langfuse's, so that no API test reaches a real Langfuse.
+    """
+    monkeypatch.setattr(main, "make_langfuse_tracer", partial(make_langfuse_tracer, transport=langfuse.transport))
+
+
+@pytest.fixture
+def tracing(langfuse: FakeLangfuse, monkeypatch: pytest.MonkeyPatch) -> Iterator[FakeLangfuse]:
+    """
+    Tracing on, with the keys of the fake Langfuse's project. .env.test leaves it off, as the SDK takes about two seconds
+    to shut down, which every test would wait for when the API stops. The API reads the settings once per process, so
+    they are read again at its next startup, and again after the test.
+    """
+    monkeypatch.setenv("LANGFUSE__ENABLED", "true")
+    monkeypatch.setenv("LANGFUSE__PUBLIC_KEY", langfuse.public_key)
+    monkeypatch.setenv("LANGFUSE__SECRET_KEY", langfuse.secret_key)
+    get_settings.cache_clear()
+    yield langfuse
+    get_settings.cache_clear()
 
 
 @pytest.fixture
