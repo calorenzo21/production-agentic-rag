@@ -323,6 +323,7 @@ async def ask_question_stream(
     ollama_client: OllamaDep,
     database: DatabaseDep,
     settings: SettingsDep,
+    cache_client: CacheDep,
 ) -> StreamingResponse:
     """Streaming RAG endpoint - returns answer as it's generated."""
     # Unlike the course's, the Search and the wait for Ollama's first piece of text happen before the stream opens, as
@@ -330,6 +331,14 @@ async def ask_question_stream(
     # tells of it in an event.
     # And it checks neither OpenSearch's health nor Ollama's inside the stream (README.md).
     try:
+        # Check exact cache first, as /ask does, for a Conversation's first question alone, and before the stream opens,
+        # so that a hit's Answer is saved before its first event, and a failure to save it answers with an HTTP status
+        # (README.md).
+        cached_response, may_cache = await _read_cache(cache_client, request)
+        if cached_response is not None:
+            logger.info("Returning cached response for exact streaming query match")
+            return _event_stream(_events_of(await _answer_from_cache(database, request, cached_response)))
+
         # As /ask's, the question belongs to a Conversation, whose earlier questions and Answers the Answer is written
         # with, read before the Search, so that a Conversation that does not exist costs none (README.md).
         history = await _history(database, request.conversation_id, settings.ollama_history_answers)
@@ -425,6 +434,21 @@ async def ask_question_stream(
                 search_query=search_query,
             )
 
+            # Store response in exact match cache, once saved, as /ask does, unless /ask's would not be, and before the
+            # final event, so that the same question asked once it has arrived is a hit. The course's caches whatever it
+            # streamed once its stream ends, though it ended before Ollama said it was done (README.md).
+            response = AskResponse(
+                query=request.query,
+                answer=full_response,
+                sources=sources,
+                chunks_used=len(chunks),
+                search_mode=search_mode,
+                search_query=search_query,
+                conversation_id=conversation_id,
+            )
+            if may_cache and _cacheable(request, response):
+                await cache_client.store_response(request, response)
+
             yield _event({"answer": full_response, "done": True})
 
         # Unlike the course's, the event holds a fixed text rather than the exception's, which the log keeps (README.md).
@@ -441,6 +465,26 @@ async def ask_question_stream(
 def _event(data: dict[str, Any]) -> str:
     """A server-sent event that holds the data as JSON."""
     return f"data: {json.dumps(data)}\n\n"
+
+
+async def _events_of(response: AskResponse) -> AsyncGenerator[str, None]:
+    """
+    The events of a written Answer, for an Answer from the cache, which its new Conversation already holds: the first,
+    then the whole Answer as one piece of text, then the final event. The course's sends the Answer split on whitespace, a
+    word to each event, followed by a space, so that its newlines, and with them its paragraphs and lists, are lost
+    (README.md).
+    """
+    yield _event(
+        {
+            "sources": [source.model_dump() for source in response.sources],
+            "chunks_used": response.chunks_used,
+            "search_mode": response.search_mode,
+            "search_query": response.search_query,
+            "conversation_id": str(response.conversation_id),
+        }
+    )
+    yield _event({"chunk": response.answer})
+    yield _event({"answer": response.answer, "done": True})
 
 
 async def _one_event(data: dict[str, Any]) -> AsyncGenerator[str, None]:
