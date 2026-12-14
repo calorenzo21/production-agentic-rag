@@ -9,14 +9,23 @@ cd "$(dirname "$0")/.."
 OPENSEARCH_IMAGE=opensearchproject/opensearch:2.19.0
 PLACEHOLDER=generated-by-make-setup
 
-password() { openssl rand -hex 24; }
-fernet_key() { openssl rand -base64 32 | tr '+/' '-_'; }
+# A new value for the secret named, in the format the service that reads it requires.
+secret() {
+    case "$1" in
+    AIRFLOW_FERNET_KEY) openssl rand -base64 32 | tr '+/' '-_' ;;
+    # Langfuse requires 256 bits as 64 hexadecimal characters.
+    LANGFUSE_ENCRYPTION_KEY) openssl rand -hex 32 ;;
+    # The prefixes of a Langfuse project's keys.
+    LANGFUSE__PUBLIC_KEY) echo "pk-lf-$(openssl rand -hex 24)" ;;
+    LANGFUSE__SECRET_KEY) echo "sk-lf-$(openssl rand -hex 24)" ;;
+    *) openssl rand -hex 24 ;;
+    esac
+}
 
 if [ ! -f .env ]; then
     while IFS= read -r line; do
         case "$line" in
-        AIRFLOW_FERNET_KEY="$PLACEHOLDER") echo "AIRFLOW_FERNET_KEY=$(fernet_key)" ;;
-        *"=$PLACEHOLDER") echo "${line%%=*}=$(password)" ;;
+        *"=$PLACEHOLDER") echo "${line%%=*}=$(secret "${line%%=*}")" ;;
         *) echo "$line" ;;
         esac
     done <.env.example >.env.partial
@@ -29,7 +38,7 @@ fi
 while IFS= read -r line; do
     case "$line" in
     *"=$PLACEHOLDER")
-        grep -q "^${line%%=*}=" .env || echo "${line%%=*}=$(password)" >>.env
+        grep -q "^${line%%=*}=" .env || echo "${line%%=*}=$(secret "${line%%=*}")" >>.env
         ;;
     esac
 done <.env.example
