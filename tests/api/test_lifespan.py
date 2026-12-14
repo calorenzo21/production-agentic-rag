@@ -1,5 +1,6 @@
 """
-The API starting and stopping, against a real PostgreSQL, OpenSearch and Redis, all disposable, with Jina and Ollama faked.
+The API starting and stopping, against a real PostgreSQL, OpenSearch and Redis, all disposable, with Jina, Ollama and
+Langfuse faked.
 """
 
 import asyncio
@@ -12,6 +13,7 @@ from src.db.interfaces.base import BaseDatabase
 from src.main import app
 
 from tests.fake_jina import FakeJina
+from tests.fake_langfuse import FakeLangfuse
 from tests.fake_ollama import FakeOllama
 
 
@@ -56,3 +58,16 @@ async def test_the_api_keeps_its_redis_client_open_while_it_runs_and_closes_it_w
             break
         await asyncio.sleep(0.01)
     assert not connections(redis) & the_apis_connections
+
+
+async def test_a_trace_still_pending_when_the_api_stops_reaches_langfuse(
+    database: BaseDatabase, opensearch: OpenSearch, redis: Redis, tracing: FakeLangfuse
+) -> None:
+    async with LifespanManager(app):
+        # Nothing traces a question yet, so the trace is started with the API's tracer itself.
+        with app.state.langfuse_tracer.trace_rag_request(query="What is attention?"):
+            pass
+        # The SDK sends what it holds once a second by default, from its own thread, so the trace is still pending.
+        assert tracing.traces == []
+
+    assert [trace.input for trace in tracing.traces] == [{"query": "What is attention?"}]
