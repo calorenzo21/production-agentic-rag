@@ -46,10 +46,23 @@ def connect(user: str, password: str, database: str) -> None:
     psycopg2.connect(host="localhost", port=5432, user=user, password=password, dbname=database).close()
 
 
+# The Langfuse v3 server and the services the course's Week 7 adds for it (ADR 0007).
+LANGFUSE_SERVICES = {"langfuse", "langfuse-worker", "clickhouse", "langfuse-postgres", "langfuse-redis", "langfuse-minio"}
+
+
 def test_every_service_is_healthy() -> None:
     state = services()
 
-    assert state.keys() == {"migrate", "api", "redis", "opensearch", "opensearch-dashboards", "airflow", "postgres"}
+    assert state.keys() == {
+        "migrate",
+        "api",
+        "redis",
+        "opensearch",
+        "opensearch-dashboards",
+        "airflow",
+        "postgres",
+        *LANGFUSE_SERVICES,
+    }
     assert state.pop("migrate")["ExitCode"] == 0
     for name, service in state.items():
         assert service["Health"] == "healthy", name
@@ -60,6 +73,25 @@ def test_ports_are_published_on_loopback_only() -> None:
 
     assert published
     assert {port["URL"] for port in published} == {"127.0.0.1"}
+
+
+def test_langfuse_publishes_its_web_worker_and_object_storage_alone() -> None:
+    state = services()
+
+    published = {
+        (name, port["URL"], port["PublishedPort"])
+        for name in LANGFUSE_SERVICES
+        for port in state[name]["Publishers"]
+        if port["PublishedPort"]
+    }
+
+    # Its web on 3001, as in the course's Week 7, since the interface holds 3000, and its object storage where the
+    # browser uploads media.
+    assert published == {
+        ("langfuse", "127.0.0.1", 3001),
+        ("langfuse-worker", "127.0.0.1", 3030),
+        ("langfuse-minio", "127.0.0.1", 9090),
+    }
 
 
 def test_the_api_reaches_the_database_opensearch_redis_and_native_ollama() -> None:
@@ -406,6 +438,37 @@ def test_the_api_alone_receives_the_redis_settings_with_the_password_from_env() 
     assert receives_the_generated_password
 
 
+# Each of Langfuse's secrets in .env, with the services that use it, all of them Langfuse's.
+LANGFUSE_SECRETS = {
+    "LANGFUSE_NEXTAUTH_SECRET": {"langfuse"},
+    "LANGFUSE_SALT": {"langfuse", "langfuse-worker"},
+    "LANGFUSE_ENCRYPTION_KEY": {"langfuse", "langfuse-worker"},
+    "LANGFUSE_POSTGRES_PASSWORD": {"langfuse", "langfuse-worker", "langfuse-postgres"},
+    "LANGFUSE_CLICKHOUSE_PASSWORD": {"langfuse", "langfuse-worker", "clickhouse"},
+    "LANGFUSE_REDIS_PASSWORD": {"langfuse", "langfuse-worker", "langfuse-redis"},
+    "LANGFUSE_MINIO_SECRET_KEY": {"langfuse", "langfuse-worker", "langfuse-minio"},
+    "LANGFUSE_ADMIN_PASSWORD": {"langfuse"},
+    # Langfuse's alone until the API sends it traces.
+    "LANGFUSE__PUBLIC_KEY": {"langfuse"},
+    "LANGFUSE__SECRET_KEY": {"langfuse"},
+}
+
+
+def test_each_langfuse_secret_reaches_only_the_langfuse_services_that_use_it() -> None:
+    generated = {name for name, value in dotenv_values(REPOSITORY / ".env.example").items() if value == "generated-by-make-setup"}
+    assert {name for name in generated if name.startswith("LANGFUSE")} == LANGFUSE_SECRETS.keys()
+    environments = {name: environment(service["ID"]) for name, service in services().items()}
+
+    # By value, as a database URL holds its password. Service names only, as the values are secrets, which a failed
+    # assertion on them would print.
+    receiving = {
+        secret: {name for name, variables in environments.items() if any(ENV[secret] in value for value in variables.values())}
+        for secret in LANGFUSE_SECRETS
+    }
+
+    assert receiving == LANGFUSE_SECRETS
+
+
 def test_no_container_receives_the_former_flat_opensearch_settings() -> None:
     former = {"OPENSEARCH_HOST", "OPENSEARCH_USERNAME", "OPENSEARCH_PASSWORD", "OPENSEARCH_CA_CERTS"}
 
@@ -485,3 +548,50 @@ def test_redis_refuses_a_command_without_its_password_and_accepts_one_with_the_g
 
 def test_dashboards_requires_a_login() -> None:
     assert httpx.get("http://localhost:5601/app/home").status_code == 302
+
+
+LANGFUSE_URL = "http://127.0.0.1:3001"
+
+
+def test_langfuse_refuses_a_sign_up() -> None:
+    # A sign-up Langfuse would accept were it allowed, as it checks the request before whether sign-up is.
+    someone = {"name": "Someone", "email": "someone@example.com", "password": "a-password-1"}
+
+    response = httpx.post(f"{LANGFUSE_URL}/api/auth/signup", json=someone, timeout=10)
+
+    assert (response.status_code, response.json()) == (422, {"message": "Sign up is disabled."})
+
+
+def langfuse_projects(public_key: str, secret_key: str) -> httpx.Response:
+    """The projects Langfuse's public API lists for a pair of keys: the one they belong to."""
+    return httpx.get(f"{LANGFUSE_URL}/api/public/projects", auth=(public_key, secret_key), timeout=10)
+
+
+def test_langfuse_public_api_accepts_the_project_keys_from_env() -> None:
+    public_key, secret_key = ENV["LANGFUSE__PUBLIC_KEY"], ENV["LANGFUSE__SECRET_KEY"]
+
+    accepted = langfuse_projects(public_key, secret_key)
+
+    # Langfuse created the project with them at its first start.
+    assert accepted.status_code == 200, accepted.text
+    assert [project["id"] for project in accepted.json()["data"]] == ["agentic-rag"]
+    # Named, as a failed assertion would print the call with its public key.
+    refused = langfuse_projects(public_key, "sk-lf-not-the-projects")
+    assert refused.status_code == 401
+
+
+def langfuse_login(password: str) -> str | None:
+    """Log in to Langfuse as its admin, as its login form does, and return the email its session then holds, if any."""
+    with httpx.Client(base_url=LANGFUSE_URL, timeout=10) as langfuse:
+        csrf_token = langfuse.get("/api/auth/csrf").json()["csrfToken"]
+        credentials = {"email": "admin@example.com", "password": password, "csrfToken": csrf_token, "json": "true"}
+        langfuse.post("/api/auth/callback/credentials", data=credentials)
+        session = langfuse.get("/api/auth/session").json()
+    return session.get("user", {}).get("email") if session else None
+
+
+def test_langfuse_rejects_the_courses_admin_password_and_accepts_the_generated_one() -> None:
+    assert langfuse_login("admin123") is None
+    # Named, as a failed assertion would print the call with its password.
+    logged_in_as = langfuse_login(ENV["LANGFUSE_ADMIN_PASSWORD"])
+    assert logged_in_as == "admin@example.com"

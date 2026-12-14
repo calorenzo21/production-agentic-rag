@@ -28,6 +28,7 @@ health: ## Check all services health
 	(curl -fsS http://localhost:8000/api/v1/health || echo '"API not responding"') | jq .; \
 	(curl -fsS --cacert secrets/opensearch/ca.crt --user "rag_app:$$OPENSEARCH_APP_PASSWORD" https://localhost:9200/_cluster/health || echo '"OpenSearch not responding"') | jq .; \
 	(curl -fsS http://localhost:8080/api/v2/monitor/health || echo '"Airflow not responding"') | jq .; \
+	(curl -fsS http://127.0.0.1:3001/api/public/health || echo '"Langfuse not responding"') | jq .; \
 	(curl -fsS http://localhost:11434/api/version || echo '"Ollama not responding"') | jq .
 
 # Index
