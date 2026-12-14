@@ -8,11 +8,12 @@ from uuid import UUID, uuid4
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse
 from src.db.interfaces.base import BaseDatabase
-from src.dependencies import DatabaseDep, EmbeddingsDep, OllamaDep, OpenSearchDep, SettingsDep
-from src.exceptions import ConversationNotFound, OllamaException, OllamaModelNotFound, OpenSearchException
+from src.dependencies import CacheDep, DatabaseDep, EmbeddingsDep, OllamaDep, OpenSearchDep, SettingsDep
+from src.exceptions import CacheUnavailable, ConversationNotFound, OllamaException, OllamaModelNotFound, OpenSearchException
 from src.models.conversation import Answer
 from src.repositories.conversation import ConversationRepository
 from src.schemas.api.ask import AskRequest, AskResponse, Source
+from src.services.cache.client import CacheClient, CachedResponse
 from src.services.embeddings.jina_client import JinaEmbeddingsClient
 from src.services.ollama.client import OllamaClient
 from src.services.opensearch.client import OpenSearchClient
@@ -169,6 +170,59 @@ async def _save_answer(
     await asyncio.to_thread(save)
 
 
+async def _read_cache(cache_client: CacheClient, request: AskRequest) -> tuple[CachedResponse | None, bool]:
+    """
+    The cached response to the question, or None on a miss, and whether its Answer may be written to the cache. Unlike
+    the course's, only a Conversation's first question reads the cache, and writes it, as a follow-up's Answer depends on
+    its Conversation. A read that fails is a miss, whose Answer is not written to the cache either, so that a question
+    waits on Redis about a second at most, where the course's waits on it to read, then to write (README.md).
+    """
+    if request.conversation_id is not None:
+        return None, False
+    try:
+        return await cache_client.find_cached_response(request), True
+    except CacheUnavailable:
+        return None, False
+
+
+async def _answer_from_cache(database: BaseDatabase, request: AskRequest, cached_response: CachedResponse) -> AskResponse:
+    """
+    The response to a Conversation's first question from the cache, without an embedding, a Search or a generation. Its
+    Answer starts a new Conversation, saved as a written Answer is, with the question as written as its standalone
+    question, the settings asked for and the cached search_mode, so that nothing tells it from a written Answer. The
+    course's returns the cached response, which here holds no conversation_id (README.md).
+    """
+    conversation_id = uuid4()
+    await _save_answer(
+        database,
+        request,
+        conversation_id,
+        text=cached_response.answer,
+        sources=cached_response.sources,
+        search_mode=cached_response.search_mode,
+        search_query=request.query,
+    )
+    return AskResponse(
+        query=request.query,
+        answer=cached_response.answer,
+        sources=cached_response.sources,
+        chunks_used=cached_response.chunks_used,
+        search_mode=cached_response.search_mode,
+        search_query=request.query,
+        conversation_id=conversation_id,
+    )
+
+
+def _cacheable(request: AskRequest, response: AskResponse) -> bool:
+    """
+    Whether the response may be cached: unless no Chunk matched, which the course's does not cache either, so that asking
+    again finds the Papers indexed since, or its Search fell back to words alone when words and meaning were asked for,
+    so that asking again tries words and meaning, which the course's caches, labelled hybrid (README.md).
+    """
+    fell_back_to_words_alone = request.use_hybrid and response.search_mode == "bm25"
+    return response.chunks_used > 0 and not fell_back_to_words_alone
+
+
 @ask_router.post("/ask", response_model=AskResponse)
 async def ask_question(
     request: AskRequest,
@@ -177,6 +231,7 @@ async def ask_question(
     ollama_client: OllamaDep,
     database: DatabaseDep,
     settings: SettingsDep,
+    cache_client: CacheDep,
 ) -> AskResponse:
     """
     RAG endpoint for question answering.
@@ -188,6 +243,12 @@ async def ask_question(
     # Unlike the course's, it checks neither OpenSearch's health nor Ollama's before each question: a failure of either
     # tells instead. And no response holds the exception's text, which the course's 500 does (README.md).
     try:
+        # Check exact cache first, for a Conversation's first question alone (README.md).
+        cached_response, may_cache = await _read_cache(cache_client, request)
+        if cached_response is not None:
+            logger.info("Returning cached response for exact query match")
+            return await _answer_from_cache(database, request, cached_response)
+
         # Unlike the course's, which answers each question on its own, the question belongs to a Conversation, whose
         # earlier questions and Answers the Answer is written with, read before the Search, so that a Conversation that
         # does not exist costs none (README.md).
@@ -229,6 +290,10 @@ async def ask_question(
             search_query=search_query,
             conversation_id=conversation_id,
         )
+
+        # Store response in exact match cache, once saved (README.md).
+        if may_cache and _cacheable(request, response):
+            await cache_client.store_response(request, response)
 
         logger.info(f"Successfully generated answer for query: '{request.query}'")
         return response

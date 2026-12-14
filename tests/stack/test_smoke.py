@@ -238,6 +238,22 @@ def test_a_follow_up_in_the_real_questions_conversation_gets_an_answer_and_a_sea
     assert first["search_query"] not in {question, real_answer["search_query"]}, first
 
 
+def test_the_real_question_asked_again_gets_its_answer_word_for_word_from_the_cache_in_a_new_conversation(
+    real_answer: dict, conversations_started: set[str]
+) -> None:
+    # Cached only when searched by words and meaning, as asked, so Jina embedded the question.
+    assert real_answer["search_mode"] == "hybrid", real_answer
+
+    response = ask({"query": real_answer["query"]})
+
+    assert response.status_code == 200, response.text
+    again: dict = response.json()
+    conversations_started.add(again["conversation_id"])
+    assert again["conversation_id"] != real_answer["conversation_id"]
+    # Word for word, with its Sources, which the native Ollama, at the course's temperature, would not write twice.
+    assert {**again, "conversation_id": None} == {**real_answer, "conversation_id": None}
+
+
 def test_the_api_names_ollama_model_as_the_default_among_the_models_native_ollama_has_that_can_write_an_answer() -> None:
     model = ollama_model()
 
