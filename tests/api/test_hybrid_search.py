@@ -15,7 +15,7 @@ from src.config import get_settings
 from src.db.interfaces.base import BaseDatabase
 from src.services.opensearch.factory import make_opensearch_client
 
-from tests.api.hanging_opensearch import HangingOpenSearch
+from tests.api.hanging_server import HangingServer
 from tests.fake_jina import Failure, FakeJina, halfway, own_vector
 from tests.papers import chunk_index, content, hold_and_index, paper, words
 
@@ -352,7 +352,7 @@ async def test_a_search_answers_503_without_the_exceptions_text_when_opensearch_
 
 
 async def test_the_api_answers_another_request_while_a_search_waits_for_an_opensearch_that_does_not_answer(
-    hanging_opensearch: HangingOpenSearch, client: AsyncClient
+    hanging_opensearch: HangingServer, client: AsyncClient
 ) -> None:
     async with hanging_opensearch.hanging() as asked:
         search = asyncio.create_task(client.post(SEARCH, json={"query": "attention"}))

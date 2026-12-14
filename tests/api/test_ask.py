@@ -11,7 +11,7 @@ import pytest
 from httpx import AsyncClient
 from src.db.interfaces.base import BaseDatabase
 
-from tests.api.hanging_opensearch import HangingOpenSearch
+from tests.api.hanging_server import HangingServer
 from tests.fake_jina import Failure as JinaFailure
 from tests.fake_jina import FakeJina
 from tests.fake_ollama import Failure as OllamaFailure
@@ -511,7 +511,7 @@ async def test_a_question_in_a_conversation_that_does_not_exist_answers_404_with
 
 
 async def test_the_api_answers_another_request_while_a_question_waits_for_an_opensearch_that_does_not_answer(
-    hanging_opensearch: HangingOpenSearch, client: AsyncClient
+    hanging_opensearch: HangingServer, client: AsyncClient
 ) -> None:
     async with hanging_opensearch.hanging() as asked:
         question = asyncio.create_task(client.post(ASK, json={"query": "attention"}))

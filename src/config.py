@@ -96,6 +96,27 @@ class OpenSearchSettings(DefaultSettings):
     ca_certs: str = "secrets/opensearch/ca.crt"
 
 
+class RedisSettings(DefaultSettings):
+    """Redis cache settings."""
+
+    # Without its prefix, it would also read unprefixed variables such as HOST and PASSWORD.
+    model_config = SettingsConfigDict(env_prefix="REDIS__")
+
+    host: str = "localhost"
+    port: int = 6379
+    # The course's Redis requires none. This one requires the password make setup generates (README.md).
+    password: str = ""
+    db: int = 0
+    decode_responses: bool = True
+    # The course waits 30 seconds for each, and retries, so a Redis that hangs stalls every request. This client waits 1
+    # second at most and does not retry, so the API never waits on Redis for much longer than a second (README.md).
+    socket_timeout: int = 1
+    socket_connect_timeout: int = 1
+
+    # Cache settings
+    ttl_hours: int = 6  # Cache TTL in hours
+
+
 class Settings(DefaultSettings):
     """Application settings."""
 
@@ -135,6 +156,9 @@ class Settings(DefaultSettings):
 
     # OpenSearch settings
     opensearch: OpenSearchSettings = Field(default_factory=OpenSearchSettings)
+
+    # Redis settings, for the cache
+    redis: RedisSettings = Field(default_factory=RedisSettings)
 
     @field_validator("postgres_database_url")
     @classmethod

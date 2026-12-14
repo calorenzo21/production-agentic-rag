@@ -2,11 +2,13 @@
 
 from collections.abc import AsyncIterator, Iterator
 from functools import partial
+from urllib.parse import urlsplit
 
 import pytest
 from asgi_lifespan import LifespanManager
 from httpx import ASGITransport, AsyncClient
 from opensearchpy import OpenSearch
+from redis import Redis
 from src import main
 from src.config import get_settings
 from src.db.interfaces.base import BaseDatabase
@@ -14,7 +16,7 @@ from src.services.embeddings.factory import make_embeddings_service
 from src.services.ollama.factory import make_ollama_client
 from starlette.types import ASGIApp
 
-from tests.api.hanging_opensearch import HangingOpenSearch
+from tests.api.hanging_server import HangingServer
 from tests.fake_jina import FakeJina
 from tests.fake_ollama import FakeOllama
 
@@ -63,19 +65,27 @@ def ollama_model_named_otherwise(monkeypatch: pytest.MonkeyPatch) -> Iterator[st
 
 
 @pytest.fixture
-def hanging_opensearch(opensearch_down: None) -> HangingOpenSearch:
+def hanging_opensearch(opensearch_down: None) -> HangingServer:
     """
     OpenSearch, which the test makes hang. Until then it is down, as opensearch_down makes it, so that the API starts at
     once, where a hanging OpenSearch would keep its startup waiting for opensearch-py's timeout, 10 seconds.
     """
-    return HangingOpenSearch(get_settings().opensearch.host)
+    address = urlsplit(get_settings().opensearch.host)
+    return HangingServer(address.hostname, address.port)
 
 
 @pytest.fixture
-async def api(database: BaseDatabase, opensearch: OpenSearch) -> AsyncIterator[ASGIApp]:
+def hanging_redis(redis_down: None) -> HangingServer:
+    """Redis, which the test makes hang. Until then it is down, as redis_down makes it."""
+    settings = get_settings().redis
+    return HangingServer(settings.host, settings.port)
+
+
+@pytest.fixture
+async def api(database: BaseDatabase, opensearch: OpenSearch, redis: Redis) -> AsyncIterator[ASGIApp]:
     """
     The API, started. It connects at startup, and creates the Index, so it starts once the disposable PostgreSQL and
-    OpenSearch are set up. It reaches the fake Jina and the fake Ollama.
+    OpenSearch are set up. It reaches the disposable Redis, the fake Jina and the fake Ollama.
     """
     async with LifespanManager(main.app) as manager:
         yield manager.app

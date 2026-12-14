@@ -5,6 +5,7 @@ from fastapi import Depends, Request
 from sqlalchemy.orm import Session
 from src.config import Settings, get_settings
 from src.db.interfaces.base import BaseDatabase
+from src.services.cache.client import CacheClient
 from src.services.embeddings.jina_client import JinaEmbeddingsClient
 from src.services.ollama.client import OllamaClient
 from src.services.opensearch.client import OpenSearchClient
@@ -40,6 +41,13 @@ def get_ollama_client(request: Request) -> OllamaClient:
     return ollama_client
 
 
+# Unlike the course's, it never returns None: the API starts with the cache's client even without Redis (README.md).
+def get_cache_client(request: Request) -> CacheClient:
+    """Get cache client from the request state."""
+    cache_client: CacheClient = request.app.state.cache_client
+    return cache_client
+
+
 # Dependency annotations
 SettingsDep = Annotated[Settings, Depends(get_settings)]
 DatabaseDep = Annotated[BaseDatabase, Depends(get_database)]
@@ -47,3 +55,4 @@ SessionDep = Annotated[Session, Depends(get_db_session)]
 OpenSearchDep = Annotated[OpenSearchClient, Depends(get_opensearch_client)]
 EmbeddingsDep = Annotated[JinaEmbeddingsClient, Depends(get_embeddings_service)]
 OllamaDep = Annotated[OllamaClient, Depends(get_ollama_client)]
+CacheDep = Annotated[CacheClient, Depends(get_cache_client)]

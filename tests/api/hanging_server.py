@@ -1,27 +1,28 @@
-"""An OpenSearch that hangs, at the network's edge, for the API tests of what the API does while it waits for OpenSearch."""
+"""
+A server that hangs, at the network's edge, such as OpenSearch or Redis, for the API tests of what the API does while it
+waits for one.
+"""
 
 import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from urllib.parse import urlsplit
 
 
-class HangingOpenSearch:
+class HangingServer:
     """
-    OpenSearch at a host where it refuses every connection, as if it were down, until it hangs: it then accepts
+    A server at a host and port where it refuses every connection, as if it were down, until it hangs: it then accepts
     connections, but never answers a request.
     """
 
-    def __init__(self, host: str) -> None:
-        address = urlsplit(host)
-        self._hostname = address.hostname
-        self._port = address.port
+    def __init__(self, hostname: str | None, port: int | None) -> None:
+        self._hostname = hostname
+        self._port = port
 
     @asynccontextmanager
     async def hanging(self) -> AsyncIterator[asyncio.Event]:
         """
         Hang until the block ends, then drop every connection, and refuse new ones again, so that whatever waits for an
-        answer fails at once. The event is set once OpenSearch is asked a request.
+        answer fails at once. The event is set once the server is asked a request.
         """
         asked = asyncio.Event()
         connections: list[asyncio.StreamWriter] = []

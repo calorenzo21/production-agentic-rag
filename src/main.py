@@ -9,6 +9,7 @@ from src.config import get_settings
 from src.db.factory import make_database
 from src.routers import conversations, hybrid_search, models, papers, ping
 from src.routers.ask import ask_router, stream_router
+from src.services.cache.factory import make_cache_client
 from src.services.embeddings.factory import make_embeddings_service
 from src.services.ollama.factory import make_ollama_client
 from src.services.opensearch.factory import make_opensearch_client
@@ -57,18 +58,24 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         logger.warning("OpenSearch connection failed - search features will be limited")
 
     # Unlike the course, the API builds neither the arXiv client nor the PDF parser: no endpoint downloads or parses
-    # PDFs, and the API image has no Docling. Of the course's other services, it builds the Jina and Ollama clients.
+    # PDFs, and the API image has no Docling. Of the course's other services, it builds the Jina and Ollama clients, and
+    # the cache's.
     embeddings_service = make_embeddings_service()
     app.state.embeddings_service = embeddings_service
     ollama_client = make_ollama_client()
     app.state.ollama_client = ollama_client
+    # Unlike the course's, the cache's client does not reach Redis at startup, so the API starts without Redis (README.md).
+    cache_client = make_cache_client(settings)
+    app.state.cache_client = cache_client
 
     logger.info("API ready")
     yield
 
-    # Cleanup. The course never closes the Jina client (README.md). Its Ollama client holds no connection to close.
+    # Cleanup. The course never closes the Jina client or the cache's (README.md). Its Ollama client holds no connection
+    # to close.
     await embeddings_service.close()
     await ollama_client.close()
+    await cache_client.close()
     database.teardown()
     logger.info("API shutdown complete")
 

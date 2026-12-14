@@ -56,6 +56,7 @@ services:
     container_name: rag-api
     ports:
       - "127.0.0.1:8000:8000"
+    # Unlike the course's, it does not wait for Redis, as it starts without it.
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -69,10 +70,48 @@ services:
       start_period: 40s
     environment:
       <<: *app-environment
+      # The cache's settings. Only the API uses Redis, so Airflow receives none of them.
+      REDIS__HOST: redis
+      REDIS__PORT: "6379"
+      REDIS__PASSWORD: ${REDIS__PASSWORD:?run make setup}
+      REDIS__DB: ${REDIS__DB:-0}
+      REDIS__DECODE_RESPONSES: ${REDIS__DECODE_RESPONSES:-true}
+      REDIS__SOCKET_TIMEOUT: ${REDIS__SOCKET_TIMEOUT:-1}
+      REDIS__SOCKET_CONNECT_TIMEOUT: ${REDIS__SOCKET_CONNECT_TIMEOUT:-1}
+      REDIS__TTL_HOURS: ${REDIS__TTL_HOURS:-6}
     extra_hosts:
       - host.docker.internal:host-gateway
     volumes:
       - ./secrets/opensearch/ca.crt:/certs/opensearch-ca.crt:ro
+    networks:
+      - rag-network
+
+  # The cache's store, which only the API uses.
+  redis:
+    image: redis:7-alpine
+    container_name: rag-redis
+    # Unlike the course's, it requires the password make setup generates. The shell reads it from the environment, so that
+    # it stays out of the container's command, which docker ps shows, and runs the image's entrypoint again, which starts
+    # redis-server as the redis user.
+    command:
+      - sh
+      - -c
+      - exec docker-entrypoint.sh redis-server --appendonly yes --maxmemory 256mb --maxmemory-policy allkeys-lru --requirepass "$$REDISCLI_AUTH"
+    environment:
+      # The password, which redis-cli also logs in with, so that the healthcheck's ping is answered.
+      - REDISCLI_AUTH=${REDIS__PASSWORD:?run make setup}
+    ports:
+      - "127.0.0.1:6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      # redis-cli exits 0 even when Redis refuses the ping, so the healthcheck reads its answer.
+      test: ["CMD-SHELL", "test \"$$(redis-cli ping)\" = PONG"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+    restart: unless-stopped
     networks:
       - rag-network
 
@@ -223,6 +262,7 @@ volumes:
   postgres_data:
   opensearch_data:
   airflow_logs:
+  redis_data:
 
 networks:
   rag-network:
