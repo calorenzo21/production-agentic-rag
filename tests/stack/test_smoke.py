@@ -16,6 +16,9 @@ import httpx
 import psycopg2
 import pytest
 from dotenv import dotenv_values
+from redis import AuthenticationError, Redis
+from redis.backoff import NoBackoff
+from redis.retry import Retry
 
 REPOSITORY = Path(__file__).parents[2]
 ENV = dotenv_values(REPOSITORY / ".env")
@@ -46,7 +49,7 @@ def connect(user: str, password: str, database: str) -> None:
 def test_every_service_is_healthy() -> None:
     state = services()
 
-    assert state.keys() == {"migrate", "api", "opensearch", "opensearch-dashboards", "airflow", "postgres"}
+    assert state.keys() == {"migrate", "api", "redis", "opensearch", "opensearch-dashboards", "airflow", "postgres"}
     assert state.pop("migrate")["ExitCode"] == 0
     for name, service in state.items():
         assert service["Health"] == "healthy", name
@@ -59,7 +62,7 @@ def test_ports_are_published_on_loopback_only() -> None:
     assert {port["URL"] for port in published} == {"127.0.0.1"}
 
 
-def test_the_api_reaches_the_database_opensearch_and_native_ollama() -> None:
+def test_the_api_reaches_the_database_opensearch_redis_and_native_ollama() -> None:
     response = httpx.get("http://localhost:8000/api/v1/health", timeout=10)
 
     assert response.status_code == 200
@@ -68,6 +71,8 @@ def test_the_api_reaches_the_database_opensearch_and_native_ollama() -> None:
     assert body["services"]["database"]["status"] == "healthy"
     # OpenSearch only answers over TLS, to a user with a password, so this proves the API connects over TLS as rag_app.
     assert body["services"]["opensearch"]["status"] == "healthy"
+    # Redis only answers a client that sends its password, so this proves the API sends the generated one.
+    assert body["services"]["redis"]["status"] == "healthy"
     assert body["services"]["ollama"]["status"] == "healthy"
 
 
@@ -387,6 +392,20 @@ def test_the_api_and_airflow_alone_receive_the_jina_key_from_env() -> None:
     assert receiving_a_key == receiving_the_key == {"api", "airflow"}
 
 
+def test_the_api_alone_receives_the_redis_settings_with_the_password_from_env() -> None:
+    expected = {name for name in dotenv_values(REPOSITORY / ".env.example") if name.startswith("REDIS__")}
+    environments = {name: environment(service["ID"]) for name, service in services().items()}
+
+    assert expected
+    for name, variables in environments.items():
+        received = {variable for variable in variables if variable.startswith("REDIS__")}
+        # Airflow included, which never uses Redis.
+        assert received == (expected if name == "api" else set()), name
+    # Compared apart, as the password is a secret, which a failed assertion on it would print.
+    receives_the_generated_password = environments["api"]["REDIS__PASSWORD"] == ENV["REDIS__PASSWORD"]
+    assert receives_the_generated_password
+
+
 def test_no_container_receives_the_former_flat_opensearch_settings() -> None:
     former = {"OPENSEARCH_HOST", "OPENSEARCH_USERNAME", "OPENSEARCH_PASSWORD", "OPENSEARCH_CA_CERTS"}
 
@@ -451,6 +470,17 @@ def test_the_application_user_only_controls_the_project_indices() -> None:
             assert created.status_code == 200, created.text
         finally:
             opensearch.delete("/arxiv-papers-smoke-test")
+
+
+def test_redis_refuses_a_command_without_its_password_and_accepts_one_with_the_generated_password() -> None:
+    # Without retrying, which redis-py does by default, also when Redis refuses a client.
+    with (
+        Redis(host="localhost", port=6379, retry=Retry(NoBackoff(), retries=0)) as anonymous,
+        pytest.raises(AuthenticationError),
+    ):
+        anonymous.ping()
+    with Redis(host="localhost", port=6379, password=ENV["REDIS__PASSWORD"]) as client:
+        assert client.ping()
 
 
 def test_dashboards_requires_a_login() -> None:

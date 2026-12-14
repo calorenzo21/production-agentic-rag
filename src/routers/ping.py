@@ -5,7 +5,7 @@ from typing import Any
 from fastapi import APIRouter
 from sqlalchemy import text
 
-from ..dependencies import DatabaseDep, OllamaDep, OpenSearchDep, SettingsDep
+from ..dependencies import CacheDep, DatabaseDep, OllamaDep, OpenSearchDep, SettingsDep
 from ..schemas.api.health import HealthResponse, ServiceStatus
 
 router = APIRouter()
@@ -13,7 +13,11 @@ router = APIRouter()
 
 @router.get("/health", response_model=HealthResponse, tags=["Health"])
 async def health_check(
-    settings: SettingsDep, database: DatabaseDep, opensearch_client: OpenSearchDep, ollama_client: OllamaDep
+    settings: SettingsDep,
+    database: DatabaseDep,
+    opensearch_client: OpenSearchDep,
+    ollama_client: OllamaDep,
+    cache_client: CacheDep,
 ) -> HealthResponse:
     """Comprehensive health check endpoint for monitoring and load balancer probes.
 
@@ -77,6 +81,16 @@ async def health_check(
             overall_status = "degraded"
     except Exception as e:
         services["ollama"] = ServiceStatus(status="unhealthy", message=str(e))
+        overall_status = "degraded"
+
+    # Not in the course's, though the course's README says it reports the cache. The cache's client is asynchronous, and
+    # waits 1 second at most without retrying, so a Redis that is down or hangs degrades the status within about a second
+    # (README.md).
+    try:
+        await cache_client.redis.ping()
+        services["redis"] = ServiceStatus(status="healthy", message="Connected successfully")
+    except Exception as e:
+        services["redis"] = ServiceStatus(status="unhealthy", message=str(e))
         overall_status = "degraded"
 
     return HealthResponse(

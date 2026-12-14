@@ -23,6 +23,10 @@ logger = logging.getLogger(__name__)
 ask_router = APIRouter(tags=["ask"])
 stream_router = APIRouter(tags=["stream"])
 
+# The Answer when no Chunk matches, the course's /ask's, which /stream gives too, where the course's says "No relevant
+# information found." (README.md).
+NO_CHUNK_ANSWER = "I couldn't find any relevant information in the papers to answer your question."
+
 
 async def _prepare_chunks_and_sources(
     request: AskRequest,
@@ -205,7 +209,7 @@ async def ask_question(
             )
         else:
             logger.warning(f"No chunks found for query: {search_query}")
-            text = "I couldn't find any relevant information in the papers to answer your question."
+            text = NO_CHUNK_ANSWER
 
         # The Conversation the question continues, or a new one, which exists once its first Answer is saved.
         conversation_id = request.conversation_id or uuid4()
@@ -278,7 +282,7 @@ async def ask_question_stream(
 
         if not chunks:
             logger.warning(f"No chunks found for query: {search_query}")
-            text = "No relevant information found."
+            text = NO_CHUNK_ANSWER
             # Saved too, as it is what the researcher sees, before its one event, which is the final one (README.md).
             await _save_answer(
                 database, request, conversation_id, text=text, sources=sources, search_mode=search_mode, search_query=search_query

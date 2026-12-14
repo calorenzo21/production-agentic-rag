@@ -1,7 +1,8 @@
 """
-The health check, through the API, against a real PostgreSQL and OpenSearch, both disposable, with Jina AI and Ollama faked
-at their HTTP edges. The Papers it counts are stored as the Ingestion stores them, then indexed with the indexing module,
-as the DAG indexes them, or else, when there are too many to index, their Chunks are written straight into the Index.
+The health check, through the API, against a real PostgreSQL, OpenSearch and Redis, all disposable, with Jina AI and Ollama
+faked at their HTTP edges. The Papers it counts are stored as the Ingestion stores them, then indexed with the indexing
+module, as the DAG indexes them, or else, when there are too many to index, their Chunks are written straight into the
+Index.
 """
 
 import asyncio
@@ -10,7 +11,7 @@ from httpx import AsyncClient
 from opensearchpy import OpenSearch, helpers
 from src.db.interfaces.base import BaseDatabase
 
-from tests.api.hanging_opensearch import HangingOpenSearch
+from tests.api.hanging_server import HangingServer
 from tests.fake_ollama import Failure, FakeOllama
 from tests.papers import chunk_index, content, hold_and_index, paper, words
 
@@ -70,7 +71,7 @@ async def test_the_health_check_reports_opensearch_unhealthy_when_the_index_is_m
 
 
 async def test_the_api_answers_another_request_while_the_health_check_waits_for_an_opensearch_that_does_not_answer(
-    hanging_opensearch: HangingOpenSearch, client: AsyncClient
+    hanging_opensearch: HangingServer, client: AsyncClient
 ) -> None:
     async with hanging_opensearch.hanging() as asked:
         health = asyncio.create_task(client.get(HEALTH))
@@ -97,3 +98,34 @@ async def test_the_ping_endpoint_answers_404(client: AsyncClient) -> None:
     response = await client.get("/api/v1/ping")
 
     assert response.status_code == 404
+
+
+async def test_the_health_check_reports_redis_healthy(client: AsyncClient) -> None:
+    response = await client.get(HEALTH)
+
+    # The disposable Redis requires a password, so the API reached it with the one its settings hold.
+    assert response.json()["services"]["redis"] == {"status": "healthy", "message": "Connected successfully"}
+
+
+async def test_with_redis_down_the_api_starts_and_the_health_check_reports_redis_unhealthy_and_the_status_degraded(
+    redis_down: None, client: AsyncClient
+) -> None:
+    response = await client.get(HEALTH)
+
+    body = response.json()
+    # Degraded, as when Ollama is down, which still answers 200.
+    assert (response.status_code, body["status"], body["services"]["redis"]["status"]) == (200, "degraded", "unhealthy")
+
+
+async def test_with_redis_hanging_the_health_check_answers_the_same_within_about_a_second(
+    hanging_redis: HangingServer, client: AsyncClient
+) -> None:
+    async with hanging_redis.hanging() as asked:
+        # Half a second more than the API waits on Redis, which a client that waited longer, or retried, would outlast.
+        async with asyncio.timeout(1.5):
+            response = await client.get(HEALTH)
+
+    body = response.json()
+    # Redis was asked, and never answered.
+    assert asked.is_set()
+    assert (response.status_code, body["status"], body["services"]["redis"]["status"]) == (200, "degraded", "unhealthy")

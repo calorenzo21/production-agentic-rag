@@ -75,7 +75,8 @@ export class FakeStream {
   /** The single event of an Answer for which no Chunk matched, which is final and starts or continues its Conversation too. */
   nothingFound() {
     this.send({
-      answer: "No relevant information found.",
+      answer:
+        "I couldn't find any relevant information in the papers to answer your question.",
       sources: [],
       done: true,
       ...this.conversation(),
