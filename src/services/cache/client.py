@@ -98,6 +98,17 @@ class CacheClient:
             logger.error(f"Error storing in cache: {e}")
             return False
 
+    # Not in the course, which answers each question on its own, so has no Conversation to delete (README.md).
+    async def remove_response(self, request: AskRequest) -> None:
+        """
+        Remove the response stored for the request, if the cache holds one. A removal that fails is skipped, as a write
+        that fails is.
+        """
+        try:
+            await self.redis.delete(self._generate_cache_key(request))
+        except Exception as e:
+            logger.error(f"Error removing from cache: {e}")
+
     # Not in the course, which never closes its Redis client (README.md).
     async def close(self) -> None:
         """Close the client's connections to Redis."""

@@ -2,9 +2,10 @@ import asyncio
 from uuid import UUID
 
 from fastapi import APIRouter, HTTPException, Query
-from src.dependencies import DatabaseDep
+from src.dependencies import CacheDep, DatabaseDep
 from src.exceptions import ConversationNotFound
 from src.repositories.conversation import ConversationRepository
+from src.schemas.api.ask import AskRequest
 from src.schemas.api.conversations import ConversationListItem, ConversationListResponse, ConversationResponse
 
 # Not in the course, which answers each question on its own (README.md).
@@ -57,15 +58,35 @@ async def open_conversation(conversation_id: UUID, database: DatabaseDep) -> Con
 
 
 @router.delete("/{conversation_id}", status_code=204)
-async def delete_conversation(conversation_id: UUID, database: DatabaseDep) -> None:
-    """Delete the Conversation and its Answers, so that it can no longer be opened, deleted or continued."""
+async def delete_conversation(conversation_id: UUID, database: DatabaseDep, cache_client: CacheDep) -> None:
+    """
+    Delete the Conversation and its Answers, so that it can no longer be opened, deleted or continued, and its first
+    Answer from the cache, so that its first question asked again with the same settings gets an Answer written anew.
+    """
 
-    def delete() -> None:
+    def delete() -> AskRequest:
         with database.get_session() as session:
-            ConversationRepository(session).delete(conversation_id)
+            repository = ConversationRepository(session)
+            first_answer = repository.get(conversation_id).answers[0]
+            # The question that started the Conversation, with the settings it was asked with, which key its Answer in
+            # the cache, whether it was written or came from there.
+            first_question = AskRequest(
+                query=first_answer.question,
+                model=first_answer.model,
+                top_k=first_answer.top_k,
+                use_hybrid=first_answer.use_hybrid,
+                categories=first_answer.categories,
+                conversation_id=None,
+            )
+            repository.delete(conversation_id)
+            return first_question
 
     # In a worker thread, as the list reaches PostgreSQL.
     try:
-        await asyncio.to_thread(delete)
+        first_question = await asyncio.to_thread(delete)
     except ConversationNotFound as e:
         raise HTTPException(status_code=404, detail="Conversation not found") from e
+
+    # Once the Conversation is deleted, so that one that does not exist removes nothing. A removal that fails is skipped,
+    # and the deletion still succeeds (ADR 0006, README.md).
+    await cache_client.remove_response(first_question)
