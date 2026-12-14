@@ -30,6 +30,9 @@ LLM_UNAVAILABLE = {"detail": "LLM service is currently unavailable"}
 ANSWER_FAILED = {"error": "Failed to complete the answer"}
 # What the API answers a question in a Conversation that PostgreSQL does not hold.
 CONVERSATION_NOT_FOUND = {"detail": "Conversation not found"}
+# The Answer when no Chunk matches, which no model writes, the course's /ask's, where the course's /stream says "No relevant
+# information found."
+NO_CHUNK_ANSWER = "I couldn't find any relevant information in the papers to answer your question."
 
 
 def post_scope(path: str) -> Scope:
@@ -242,7 +245,7 @@ async def test_when_ollama_breaks_off_a_follow_up_mid_stream_its_conversations_h
     )
 
 
-async def test_when_no_chunk_matches_a_single_event_carries_the_course_message_without_sources(
+async def test_when_no_chunk_matches_a_single_event_carries_the_same_message_as_ask_without_sources(
     client: AsyncClient, database: BaseDatabase, ollama: FakeOllama
 ) -> None:
     await hold_and_index(database, paper("2411.00001", title="Speech recognition for children"))
@@ -252,8 +255,7 @@ async def test_when_no_chunk_matches_a_single_event_carries_the_course_message_w
     [event] = events(response)
     # A new Conversation's, as the question gave none.
     event.pop("conversation_id")
-    # The course's message for /stream, which differs from its message for /ask.
-    assert event == {"answer": "No relevant information found.", "sources": [], "done": True, "search_query": "photosynthesis"}
+    assert event == {"answer": NO_CHUNK_ANSWER, "sources": [], "done": True, "search_query": "photosynthesis"}
     # Without asking any model to write it.
     assert ollama.chat_requests == []
 
@@ -273,7 +275,7 @@ async def test_the_no_chunk_answer_enters_the_history_of_the_next_question(
     _, *history, _ = chat["messages"]
     assert history == [
         {"role": "user", "content": "photosynthesis"},
-        {"role": "assistant", "content": "No relevant information found."},
+        {"role": "assistant", "content": NO_CHUNK_ANSWER},
     ]
 
 

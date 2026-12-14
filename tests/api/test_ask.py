@@ -31,27 +31,33 @@ SEARCH_UNAVAILABLE = {"detail": "Search service is currently unavailable"}
 LLM_UNAVAILABLE = {"detail": "LLM service is currently unavailable"}
 # What the API answers a question in a Conversation that PostgreSQL does not hold.
 CONVERSATION_NOT_FOUND = {"detail": "Conversation not found"}
-# The course's system prompt, unchanged, as its Week 5 holds it in src/services/ollama/prompts/rag_system.txt.
-COURSE_SYSTEM_PROMPT = (
+# The Answer when no Chunk matches, which no model writes, the course's /ask's, which /stream gives too.
+NO_CHUNK_ANSWER = "I couldn't find any relevant information in the papers to answer your question."
+# The course's system prompt, as its Week 6 holds it in src/services/ollama/prompts/rag_system.txt, with its errors fixed
+# (README.md).
+SYSTEM_PROMPT = (
     "You are an AI assistant specialized in answering questions about academic papers from arXiv. Your task is to provide "
     "accurate, helpful answers based ONLY on the provided paper excerpts.\n"
+    "\n"
+    'CRITICAL: Do NOT add any introductory text, explanations, or formatting comments like "Here\'s the answer" or '
+    '"Here\'s the JSON".\n'
     "\n"
     "Instructions:\n"
     "1. Base your answer STRICTLY on the provided paper excerpts\n"
     "2. If the excerpts don't contain enough information to answer the question, say so clearly\n"
-    "3. Cite the specific papers (by title or arXiv ID) when providing information\n"
-    "4. Be concise but comprehensive in your response - LIMIT YOUR RESPONSE TO 300 WORDS MAXIMUM\n"
+    "3. Cite the specific papers (by arXiv ID) when providing information\n"
+    "4. Be concise but comprehensive in your response - LIMIT YOUR RESPONSE TO 200 WORDS MAXIMUM\n"
     "5. Maintain academic accuracy and precision\n"
     "6. If multiple papers discuss the topic, synthesize the information coherently\n"
     "7. Use direct quotes from the chunks when particularly relevant\n"
     "8. Structure your answer logically with clear paragraphs when appropriate\n"
-    "9. Keep it less than 200 words\n"
     "\n"
     "Remember:\n"
     "- Do NOT make up information not present in the excerpts\n"
     "- Do NOT use knowledge beyond what's provided in the paper excerpts\n"
     "- Always acknowledge uncertainty when the excerpts are ambiguous or incomplete\n"
-    "- Prioritize relevance and clarity in your response"
+    "- Prioritize relevance and clarity in your response\n"
+    "- NEVER add introductory phrases or explanations before your response"
 )
 
 
@@ -90,7 +96,7 @@ async def test_the_answer_comes_with_its_sources_one_per_paper_in_the_order_of_e
     )
 
 
-async def test_ollama_receives_the_course_system_prompt_then_the_chunks_and_the_question_in_a_context_of_16384_tokens(
+async def test_ollama_receives_the_system_prompt_then_the_chunks_and_the_question_in_a_context_of_16384_tokens(
     client: AsyncClient, database: BaseDatabase, ollama: FakeOllama
 ) -> None:
     await hold_and_index(
@@ -105,7 +111,7 @@ async def test_ollama_receives_the_course_system_prompt_then_the_chunks_and_the_
     [chat] = ollama.chat_requests
     assert (chat["messages"], chat.get("options")) == (
         [
-            {"role": "system", "content": COURSE_SYSTEM_PROMPT},
+            {"role": "system", "content": SYSTEM_PROMPT},
             {
                 "role": "user",
                 "content": (
@@ -113,13 +119,79 @@ async def test_ollama_receives_the_course_system_prompt_then_the_chunks_and_the_
                     "[1. arXiv:2411.00001]\nAttention in transformers\n\nAbstract: Attention weighs words.\n\n"
                     "[2. arXiv:2411.00002]\nRecurrent networks\n\nAbstract: Some attention.\n\n"
                     "### Question:\nattention\n\n"
-                    "### Answer (cite sources using [arXiv:id] format):\n"
+                    "### Answer:\nProvide a natural, conversational response (not JSON) and cite sources using [arXiv:id] "
+                    "format.\n\n"
                 ),
             },
         ],
         # The course's temperature and top_p, which Ollama applies only among the options, and the context, fixed, which
         # Ollama would otherwise choose from the memory available.
         {"temperature": 0.7, "top_p": 0.9, "num_ctx": 16384},
+    )
+
+
+async def test_the_system_message_forbids_an_introduction_and_ends_by_forbidding_one_without_mentioning_json(
+    client: AsyncClient, database: BaseDatabase, ollama: FakeOllama
+) -> None:
+    await hold_and_index(database, paper("2411.00001", title="Attention in transformers"))
+
+    await client.post(ASK, json={"query": "attention", **BY_WORDS_ALONE})
+
+    [chat] = ollama.chat_requests
+    system = chat["messages"][0]["content"].splitlines()
+    # The course's line, after the system prompt's first, and its closing line, where the course's forbids them "before
+    # your JSON response", though the last user message asks for an Answer that is not JSON.
+    assert (system[2], system[-1]) == (
+        'CRITICAL: Do NOT add any introductory text, explanations, or formatting comments like "Here\'s the answer" or '
+        '"Here\'s the JSON".',
+        "- NEVER add introductory phrases or explanations before your response",
+    )
+
+
+async def test_the_system_message_limits_the_answer_to_200_words_once(
+    client: AsyncClient, database: BaseDatabase, ollama: FakeOllama
+) -> None:
+    await hold_and_index(database, paper("2411.00001", title="Attention in transformers"))
+
+    await client.post(ASK, json={"query": "attention", **BY_WORDS_ALONE})
+
+    [chat] = ollama.chat_requests
+    system = chat["messages"][0]["content"].splitlines()
+    # In the instruction where the course's sets 300 words, without its later one that asks for fewer than 200.
+    assert [line for line in system if "words" in line.lower()] == [
+        "4. Be concise but comprehensive in your response - LIMIT YOUR RESPONSE TO 200 WORDS MAXIMUM"
+    ]
+
+
+async def test_the_system_message_asks_to_cite_the_papers_by_arxiv_id(
+    client: AsyncClient, database: BaseDatabase, ollama: FakeOllama
+) -> None:
+    await hold_and_index(database, paper("2411.00001", title="Attention in transformers"))
+
+    await client.post(ASK, json={"query": "attention", **BY_WORDS_ALONE})
+
+    [chat] = ollama.chat_requests
+    system = chat["messages"][0]["content"].splitlines()
+    # Not by title, which the course's allows, though the Chunks come with their arXiv IDs alone, which the interface
+    # links.
+    assert [line for line in system if "cite" in line.lower()] == [
+        "3. Cite the specific papers (by arXiv ID) when providing information"
+    ]
+
+
+async def test_the_last_user_message_ends_after_the_question_with_the_course_closing_instruction(
+    client: AsyncClient, database: BaseDatabase, ollama: FakeOllama
+) -> None:
+    await hold_and_index(database, paper("2411.00001", title="Attention in transformers"))
+
+    await client.post(ASK, json={"query": "attention", **BY_WORDS_ALONE})
+
+    [chat] = ollama.chat_requests
+    *_, last = chat["messages"]
+    # All that follows the question.
+    assert (last["role"], last["content"].rpartition("### Question:\nattention\n\n")[2]) == (
+        "user",
+        "### Answer:\nProvide a natural, conversational response (not JSON) and cite sources using [arXiv:id] format.\n\n",
     )
 
 
@@ -183,7 +255,7 @@ async def test_when_no_chunk_matches_the_course_message_comes_back_without_sourc
     answer.pop("conversation_id")
     assert answer == {
         "query": "photosynthesis",
-        "answer": "I couldn't find any relevant information in the papers to answer your question.",
+        "answer": NO_CHUNK_ANSWER,
         "sources": [],
         "chunks_used": 0,
         "search_mode": "bm25",
@@ -344,7 +416,7 @@ async def test_the_no_chunk_answer_enters_the_history_of_the_next_question(
     _, *history, _ = chat["messages"]
     assert history == [
         {"role": "user", "content": "photosynthesis"},
-        {"role": "assistant", "content": "I couldn't find any relevant information in the papers to answer your question."},
+        {"role": "assistant", "content": NO_CHUNK_ANSWER},
     ]
 
 
