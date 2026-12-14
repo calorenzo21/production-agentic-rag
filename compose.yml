@@ -113,6 +113,17 @@ services:
       REDIS__SOCKET_TIMEOUT: ${REDIS__SOCKET_TIMEOUT:-1}
       REDIS__SOCKET_CONNECT_TIMEOUT: ${REDIS__SOCKET_CONNECT_TIMEOUT:-1}
       REDIS__TTL_HOURS: ${REDIS__TTL_HOURS:-6}
+      # The tracing settings. Only the API traces, so Airflow receives none of them. Its tracer sends to Langfuse's web
+      # inside Compose's network, with the project's keys, with which Langfuse created its project.
+      LANGFUSE__ENABLED: ${LANGFUSE__ENABLED:-true}
+      LANGFUSE__HOST: http://langfuse:3000
+      LANGFUSE__PUBLIC_KEY: ${LANGFUSE__PUBLIC_KEY:?run make setup}
+      LANGFUSE__SECRET_KEY: ${LANGFUSE__SECRET_KEY:?run make setup}
+      LANGFUSE__FLUSH_AT: ${LANGFUSE__FLUSH_AT:-15}
+      LANGFUSE__FLUSH_INTERVAL: ${LANGFUSE__FLUSH_INTERVAL:-1.0}
+      LANGFUSE__MAX_RETRIES: ${LANGFUSE__MAX_RETRIES:-3}
+      LANGFUSE__TIMEOUT: ${LANGFUSE__TIMEOUT:-30}
+      LANGFUSE__DEBUG: ${LANGFUSE__DEBUG:-false}
     extra_hosts:
       - host.docker.internal:host-gateway
     volumes:
