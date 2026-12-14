@@ -165,7 +165,8 @@ CONVERSATIONS = "http://localhost:8000/api/v1/conversations"
 def conversations_started() -> Iterator[set[str]]:
     """
     The ids of the Conversations the checks start, which the API deletes once they are done, whether or not they pass, so
-    that the smoke leaves none of them in rag_db, which it checks.
+    that the smoke leaves none of them in rag_db, which it checks, nor their first Answers in the cache, so that the next
+    smoke gets its real question's Answer written anew.
     """
     started: set[str] = set()
     yield started
