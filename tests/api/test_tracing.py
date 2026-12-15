@@ -29,6 +29,11 @@ from tests.papers import content, hold_and_index, paper, words
 
 ASK = "/api/v1/ask"
 
+# Settings other than the defaults, as a question asks for them, so that a trace's metadata shows the ones asked for.
+SETTINGS = {"model": "llama3.2:3b", "top_k": 5, "categories": ["cs.AI"]}
+# The same, as a trace's metadata holds them, with use_hybrid, which the question leaves as it is by default.
+SETTINGS_METADATA = {"model": "llama3.2:3b", "top_k": 5, "use_hybrid": True, "categories": ["cs.AI"]}
+
 StartedAPI = Callable[[], AbstractAsyncContextManager[AsyncClient]]
 
 
@@ -77,7 +82,7 @@ async def test_a_written_answer_is_its_traces_output_with_the_settings_asked_for
         await hold_and_index(database, paper("2411.00001", title="Attention in transformers"))
         # So that the Search that ran, by words alone, is not the one asked for.
         jina.keeps_failing(JinaFailure.SERVER_ERROR)
-        await client.post(ASK, json={"query": "What is attention?", "model": "llama3.2:3b", "top_k": 5, "categories": ["cs.AI"]})
+        await client.post(ASK, json={"query": "What is attention?", **SETTINGS})
 
     [trace] = tracing.traces
     assert ({**trace.output, "total_duration_seconds": None}, trace.metadata) == (
@@ -86,14 +91,7 @@ async def test_a_written_answer_is_its_traces_output_with_the_settings_asked_for
             "total_duration_seconds": None,
             "response_length": len("Attention weighs words [arXiv:2411.00001]."),
         },
-        {
-            "model": "llama3.2:3b",
-            "top_k": 5,
-            "use_hybrid": True,
-            "categories": ["cs.AI"],
-            "search_mode": "bm25",
-            "cache_hit": False,
-        },
+        {**SETTINGS_METADATA, "search_mode": "bm25", "cache_hit": False},
     )
 
 
@@ -313,15 +311,21 @@ async def test_a_question_that_fails_after_its_search_keeps_the_settings_and_the
         # So that the Search that ran, by words alone, is not the one asked for.
         jina.keeps_failing(JinaFailure.SERVER_ERROR)
         ollama.keeps_failing(OllamaFailure.SERVER_ERROR)
-        response = await client.post(
-            ASK, json={"query": "What is attention?", "model": "llama3.2:3b", "top_k": 5, "categories": ["cs.AI"]}
-        )
+        response = await client.post(ASK, json={"query": "What is attention?", **SETTINGS})
 
     [trace] = tracing.traces
-    assert (response.status_code, trace.metadata) == (
-        503,
-        {"model": "llama3.2:3b", "top_k": 5, "use_hybrid": True, "categories": ["cs.AI"], "search_mode": "bm25"},
-    )
+    assert (response.status_code, trace.metadata) == (503, {**SETTINGS_METADATA, "search_mode": "bm25"})
+
+
+# Apart from the one above, as OpenSearch is down before the API starts, where Jina and Ollama fail once a Paper is indexed.
+async def test_a_question_whose_search_fails_keeps_the_settings_and_the_search_mode_it_ran_with_as_its_traces_metadata(
+    opensearch_down: None, started_api: StartedAPI, tracing: FakeLangfuse
+) -> None:
+    async with started_api() as client:
+        response = await client.post(ASK, json={"query": "What is attention?", **SETTINGS})
+
+    [trace] = tracing.traces
+    assert (response.status_code, trace.metadata) == (503, {**SETTINGS_METADATA, "search_mode": "hybrid"})
 
 
 @pytest.mark.parametrize("failure", list(LangfuseFailure), ids=lambda failure: failure.value)
@@ -363,18 +367,3 @@ async def test_a_question_keeps_its_503_when_opensearch_does_not_answer_and_ends
     [trace] = tracing.traces
     errors = [(observation.level, observation.status_message) for observation in trace.observations if observation.level]
     assert (response.status_code, errors) == (503, [("ERROR", "503: Search service is currently unavailable")])
-
-
-async def test_a_question_whose_search_fails_keeps_the_search_mode_it_was_run_with_as_its_traces_metadata(
-    opensearch_down: None, started_api: StartedAPI, tracing: FakeLangfuse
-) -> None:
-    async with started_api() as client:
-        response = await client.post(
-            ASK, json={"query": "What is attention?", "model": "llama3.2:3b", "top_k": 5, "categories": ["cs.AI"]}
-        )
-
-    [trace] = tracing.traces
-    assert (response.status_code, trace.metadata) == (
-        503,
-        {"model": "llama3.2:3b", "top_k": 5, "use_hybrid": True, "categories": ["cs.AI"], "search_mode": "hybrid"},
-    )

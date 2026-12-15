@@ -163,7 +163,7 @@ class LangfuseTracer:
 
         :param trace: Parent trace object
         :param name: Name of the event
-        :param level: Log level (DEBUG, INFO, WARNING, ERROR)
+        :param level: Langfuse's level (DEBUG, DEFAULT, WARNING, ERROR)
         :param status_message: Status message
         :returns: Event object if successful, None otherwise
         """
