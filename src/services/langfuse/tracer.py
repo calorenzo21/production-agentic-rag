@@ -4,6 +4,7 @@ import logging
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from typing import Any
 from uuid import UUID
 
@@ -24,14 +25,39 @@ def _settings(request: AskRequest) -> dict[str, Any]:
     }
 
 
+# Not in the course, whose trace keeps the metadata it began with (README.md).
+@dataclass
+class RequestTrace:
+    """
+    A request's trace in Langfuse, with the metadata sent to it so far. Each update sends the metadata whole, so that the
+    trace holds it all whether Langfuse merges the metadata an update sends with the trace's or replaces it.
+    """
+
+    trace: Any
+    metadata: dict[str, Any]
+
+    @property
+    def trace_id(self) -> str:
+        """The trace's id, by which the Langfuse client creates spans, generations and events within it."""
+        return str(self.trace.trace_id)
+
+    def update(self, *, output: Any = None, **metadata: Any) -> None:
+        """
+        Update the trace with its output, when given, and its metadata with these fields added. A failure is logged,
+        where the course's fails silently.
+        """
+        self.metadata = {**self.metadata, **metadata}
+        try:
+            self.trace.update(output=output, metadata=self.metadata)
+        except Exception as e:
+            logger.error(f"Error updating Langfuse trace: {e}")
+
+
 class RAGTracer:
     """Clean, purpose-built tracer for RAG operations."""
 
     def __init__(self, tracer: LangfuseTracer) -> None:
         self.tracer = tracer
-        # Not in the course, whose trace keeps the metadata it began with: the metadata of the request's trace, as sent so
-        # far (README.md).
-        self._metadata: dict[str, Any] = {}
 
     # Unlike the course's, whose every trace belongs to one hard-coded user and its session, the trace's session is the
     # question's Conversation, so that Langfuse groups a Conversation's questions, and it has no user. Its metadata
@@ -39,12 +65,11 @@ class RAGTracer:
     # without an output. And it flushes nothing, where the course's flushes, blocking, at the end of every request: the
     # SDK sends from its own thread (README.md).
     @contextmanager
-    def trace_request(self, request: AskRequest, conversation_id: UUID) -> Iterator[Any]:
+    def trace_request(self, request: AskRequest, conversation_id: UUID) -> Iterator[RequestTrace | None]:
         """Main request trace context manager."""
-        self._metadata = _settings(request)
-        with self.tracer.trace_rag_request(
-            query=request.query, session_id=str(conversation_id), metadata=self._metadata
-        ) as trace:
+        settings = _settings(request)
+        with self.tracer.trace_rag_request(query=request.query, session_id=str(conversation_id), metadata=settings) as sdk_trace:
+            trace = RequestTrace(sdk_trace, settings) if sdk_trace else None
             try:
                 yield trace
             except Exception as e:
@@ -112,9 +137,10 @@ class RAGTracer:
     # Unlike the course's, it adds the search_mode the Search runs with to the trace's metadata before it runs, so that a
     # question whose Search fails, or that fails after it, keeps it (README.md).
     @contextmanager
-    def trace_search(self, trace: Any, query: str, top_k: int, search_mode: str) -> Iterator[Any]:
+    def trace_search(self, trace: RequestTrace | None, query: str, top_k: int, search_mode: str) -> Iterator[Any]:
         """Search operation with timing."""
-        self._update_trace(trace, search_mode=search_mode)
+        if trace:
+            trace.update(search_mode=search_mode)
         span = self.tracer.create_span(trace=trace, name="search_retrieval", input_data={"query": query, "top_k": top_k})
         try:
             yield span
@@ -204,10 +230,12 @@ class RAGTracer:
 
     # Unlike the course's, it adds to the metadata the Answer's search_mode, a hit's included, and whether the Answer came
     # from the cache, so that a hit can be told apart (README.md).
-    def end_request(self, trace: Any, response: AskResponse, total_duration: float, *, cache_hit: bool) -> None:
+    def end_request(self, trace: RequestTrace | None, response: AskResponse, total_duration: float, *, cache_hit: bool) -> None:
         """End main request trace."""
-        self._update_trace(
-            trace,
+        if not trace:
+            return
+
+        trace.update(
             output={
                 "answer": response.answer,
                 "total_duration_seconds": round(total_duration, 3),
@@ -218,26 +246,13 @@ class RAGTracer:
         )
 
     # Not in the course, whose failed questions leave their traces without an output (README.md).
-    def end_request_with_error(self, trace: Any, message: str) -> None:
+    def end_request_with_error(self, trace: RequestTrace | None, message: str) -> None:
         """
         End main request trace as failed: with the message as its output, and an event at the error level that holds it,
         as Langfuse gives a trace no level of its own, only its observations.
         """
-        self._update_trace(trace, output={"error": message})
-        self.tracer.create_event(trace=trace, name="request_error", level="ERROR", status_message=message)
-
-    def _update_trace(self, trace: Any, *, output: Any = None, **metadata: Any) -> None:
-        """
-        Update the request's trace, if any, with its output, when given, and its metadata with these fields added. The
-        metadata is sent whole, so that the trace holds it all whether Langfuse merges the metadata an update sends with
-        the trace's or replaces it.
-        """
-        self._metadata = {**self._metadata, **metadata}
         if not trace:
             return
 
-        try:
-            trace.update(output=output, metadata=self._metadata)
-        except Exception as e:
-            # Unlike the course's, which fails silently, the failure is logged.
-            logger.error(f"Error updating Langfuse trace: {e}")
+        trace.update(output={"error": message})
+        self.tracer.create_event(trace=trace, name="request_error", level="ERROR", status_message=message)
