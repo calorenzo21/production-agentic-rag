@@ -255,7 +255,7 @@ def test_the_real_question_asked_again_gets_its_answer_word_for_word_from_the_ca
     assert {**again, "conversation_id": None} == {**real_answer, "conversation_id": None}
 
 
-def test_the_real_question_asked_again_through_stream_gets_its_answer_from_the_cache_in_one_chunk(
+def test_the_real_question_asked_again_through_stream_gets_its_answer_from_the_cache_in_one_piece(
     real_answer: dict, conversations_started: set[str]
 ) -> None:
     # Cached only when searched by words and meaning, as asked, so Jina embedded the question.
