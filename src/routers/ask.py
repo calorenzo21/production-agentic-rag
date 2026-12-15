@@ -239,14 +239,16 @@ async def _answer_from_cache(
     )
 
 
-def _cacheable(request: AskRequest, response: AskResponse) -> bool:
+async def _write_cache(cache_client: CacheClient, request: AskRequest, response: AskResponse, *, may_cache: bool) -> None:
     """
-    Whether the response may be cached: unless no Chunk matched, which the course's does not cache either, so that asking
-    again finds the Papers indexed since, or its Search fell back to words alone when words and meaning were asked for,
-    so that asking again tries words and meaning, which the course's caches, labelled hybrid (README.md).
+    Store the response in the exact match cache, once its Answer is saved, when the question may write it, as _read_cache
+    tells. Unless no Chunk matched, which the course's does not cache either, so that asking again finds the Papers
+    indexed since, or its Search fell back to words alone when words and meaning were asked for, so that asking again
+    tries words and meaning, which the course's caches, labelled hybrid (README.md).
     """
     fell_back_to_words_alone = request.use_hybrid and response.search_mode == "bm25"
-    return response.chunks_used > 0 and not fell_back_to_words_alone
+    if may_cache and response.chunks_used > 0 and not fell_back_to_words_alone:
+        await cache_client.store_response(request, response)
 
 
 @ask_router.post("/ask", response_model=AskResponse)
@@ -345,8 +347,7 @@ async def ask_question(
             )
 
             # Store response in exact match cache, once saved (README.md).
-            if may_cache and _cacheable(request, response):
-                await cache_client.store_response(request, response)
+            await _write_cache(cache_client, request, response, may_cache=may_cache)
 
             rag_tracer.end_request(trace, response, time.time() - start_time, cache_hit=False)
             logger.info(f"Successfully generated answer for query: '{request.query}'")
@@ -459,15 +460,12 @@ async def ask_question_stream(
     async def generate_stream() -> AsyncGenerator[str, None]:
         try:
             # Send metadata first
-            yield _event(
-                {
-                    "sources": [source.model_dump() for source in sources],
-                    "chunks_used": len(chunks),
-                    "search_mode": search_mode,
-                    # Not in the course, which answers each question on its own (README.md).
-                    "search_query": search_query,
-                    "conversation_id": str(conversation_id),
-                }
+            yield _first_event(
+                sources=sources,
+                chunks_used=len(chunks),
+                search_mode=search_mode,
+                search_query=search_query,
+                conversation_id=conversation_id,
             )
 
             # Stream the answer, from its first piece of text, which came before the stream opened
@@ -504,8 +502,7 @@ async def ask_question_stream(
                 search_query=search_query,
                 conversation_id=conversation_id,
             )
-            if may_cache and _cacheable(request, response):
-                await cache_client.store_response(request, response)
+            await _write_cache(cache_client, request, response, may_cache=may_cache)
 
             yield _event({"answer": full_response, "done": True})
 
@@ -525,6 +522,20 @@ def _event(data: dict[str, Any]) -> str:
     return f"data: {json.dumps(data)}\n\n"
 
 
+def _first_event(*, sources: list[Source], chunks_used: int, search_mode: str, search_query: str, conversation_id: UUID) -> str:
+    """The first event of a streamed Answer, written or from the cache, which comes before its text."""
+    return _event(
+        {
+            "sources": [source.model_dump() for source in sources],
+            "chunks_used": chunks_used,
+            "search_mode": search_mode,
+            # Not in the course, which answers each question on its own (README.md).
+            "search_query": search_query,
+            "conversation_id": str(conversation_id),
+        }
+    )
+
+
 async def _events_of(response: AskResponse) -> AsyncGenerator[str, None]:
     """
     The events of a written Answer, for an Answer from the cache, which its new Conversation already holds: the first,
@@ -532,14 +543,12 @@ async def _events_of(response: AskResponse) -> AsyncGenerator[str, None]:
     word to each event, followed by a space, so that its newlines, and with them its paragraphs and lists, are lost
     (README.md).
     """
-    yield _event(
-        {
-            "sources": [source.model_dump() for source in response.sources],
-            "chunks_used": response.chunks_used,
-            "search_mode": response.search_mode,
-            "search_query": response.search_query,
-            "conversation_id": str(response.conversation_id),
-        }
+    yield _first_event(
+        sources=response.sources,
+        chunks_used=response.chunks_used,
+        search_mode=response.search_mode,
+        search_query=response.search_query,
+        conversation_id=response.conversation_id,
     )
     yield _event({"chunk": response.answer})
     yield _event({"answer": response.answer, "done": True})
