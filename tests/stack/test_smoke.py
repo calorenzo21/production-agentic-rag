@@ -310,7 +310,7 @@ def test_the_real_question_and_its_hit_are_traced_in_langfuse_each_in_its_conver
     assert generation["usageDetails"]["output"] > 0, generation
 
 
-def test_the_real_question_asked_again_through_stream_gets_its_answer_from_the_cache_in_one_chunk(
+def test_the_real_question_asked_again_through_stream_gets_its_answer_from_the_cache_in_one_piece(
     real_answer: dict, conversations_started: set[str]
 ) -> None:
     # Cached only when searched by words and meaning, as asked, so Jina embedded the question.
