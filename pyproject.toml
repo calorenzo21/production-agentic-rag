@@ -20,6 +20,7 @@ dependencies = [
     "defusedxml>=0.7.1",
     "python-dateutil>=2.9.0.post0",
     "redis>=6.4.0",
+    "langfuse>=2,<3",
 ]
 readme = "README.md"
 

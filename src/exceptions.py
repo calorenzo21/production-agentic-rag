@@ -109,6 +109,11 @@ class OllamaModelNotFound(OllamaException):
         self.model = model
 
 
+# Week 6+: cache exceptions. Not in the course, whose cache client reports a failed read as a miss (README.md).
+class CacheUnavailable(Exception):
+    """Exception raised when Redis fails a read of the cache, or does not answer it in time."""
+
+
 # General application exceptions
 class ConfigurationError(Exception):
     """Exception raised when configuration is invalid."""

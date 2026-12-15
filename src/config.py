@@ -117,6 +117,25 @@ class RedisSettings(DefaultSettings):
     ttl_hours: int = 6  # Cache TTL in hours
 
 
+class LangfuseSettings(DefaultSettings):
+    """Langfuse tracing settings."""
+
+    # Without its prefix, it would also read unprefixed variables such as HOST and DEBUG.
+    model_config = SettingsConfigDict(env_prefix="LANGFUSE__")
+
+    public_key: str = ""
+    secret_key: str = ""
+    # The course's is http://localhost:3000, where the interface listens here. This Langfuse listens on 3001 (README.md).
+    host: str = "http://127.0.0.1:3001"
+    enabled: bool = True
+    flush_at: int = 15  # Number of events before flushing
+    flush_interval: float = 1.0  # Seconds between flushes
+    # The course never passes these two to the SDK (README.md).
+    max_retries: int = 3
+    timeout: int = 30
+    debug: bool = False
+
+
 class Settings(DefaultSettings):
     """Application settings."""
 
@@ -159,6 +178,9 @@ class Settings(DefaultSettings):
 
     # Redis settings, for the cache
     redis: RedisSettings = Field(default_factory=RedisSettings)
+
+    # Langfuse settings, for tracing
+    langfuse: LangfuseSettings = Field(default_factory=LangfuseSettings)
 
     @field_validator("postgres_database_url")
     @classmethod

@@ -13,6 +13,9 @@ import httpx
 AN_ANSWER_IN_PIECES = ("An Answer", " written from", " the Chunks", " [arXiv:2411.00001].")
 # When the native Ollama's model runner fails mid-Answer, Ollama writes this, with its detail, as the stream's last line.
 RUNNER_FAILED = "an error was encountered while running the model: unexpected EOF"
+# The tokens a model reads and writes for a message, as Ollama counts them, prompt_eval_count and eval_count, unless the
+# test chose others.
+TOKEN_COUNTS = (512, 64)
 
 
 class Failure(Enum):
@@ -46,13 +49,22 @@ class _Transport(httpx.MockTransport):
 class _Stream(httpx.AsyncByteStream):
     """
     The body of a streamed chat response, as Ollama writes it: a JSON line per piece of text of the Answer the fake's
-    model writes, then one that says it is done. It tells the fake when a client closes it before Ollama is through with it.
+    model writes, then one that says it is done, with the tokens the model read and wrote. It tells the fake when a client
+    closes it before Ollama is through with it.
     """
 
-    def __init__(self, fake: "FakeOllama", model: str, pieces: tuple[str, ...], request: httpx.Request) -> None:
+    def __init__(
+        self,
+        fake: "FakeOllama",
+        model: str,
+        pieces: tuple[str, ...],
+        token_counts: tuple[int, int],
+        request: httpx.Request,
+    ) -> None:
         self._fake = fake
         self._model = model
         self._pieces = pieces
+        self._token_counts = token_counts
         self._request = request
         # Whether Ollama is through with the Answer, having written it whole, or broken it off.
         self._through = False
@@ -73,7 +85,7 @@ class _Stream(httpx.AsyncByteStream):
                 await asyncio.Event().wait()
             yield self._piece(piece)
         self._through = True
-        yield _line({**_reply(self._model, ""), "done": True, "done_reason": "stop"})
+        yield _line({**_reply(self._model, ""), **_done(*self._token_counts)})
 
     async def aclose(self) -> None:
         # Closing a response before Ollama is through with it closes its connection, which the native Ollama takes as
@@ -96,7 +108,9 @@ class FakeOllama:
     and through /api/show, it tells each one's capabilities, which the test chose, but for a model it lacks. It fails the
     next requests, or every request, or those to one path, once the test says so, though /api/version only when it is
     down, until the test says it recovers, breaks off or stalls every stream once the test says so, and keeps the body of
-    each chat request it received.
+    each chat request it received. With a message written whole, and in the last line of a streamed one, it reports how
+    many tokens the model read and wrote, as the native Ollama does, the counts the test chose for that request, or else
+    the same for every request.
     """
 
     def __init__(self) -> None:
@@ -104,6 +118,8 @@ class FakeOllama:
         # The messages the next chat requests' models write, one each, in order, before the Answer again, each with whether
         # it is written as the structured output the request asks for.
         self.next_messages: deque[tuple[str, bool]] = deque()
+        # The tokens read and written of the next chat requests, one pair each, in order, before TOKEN_COUNTS again.
+        self.next_token_counts: deque[tuple[int, int]] = deque()
         self.lacking: set[str] = set()
         # The models Ollama lists, in the order it lists them, each with its capabilities.
         self.listed: dict[str, tuple[str, ...]] = {}
@@ -134,6 +150,13 @@ class FakeOllama:
         it is, whatever the request asks for, as when Ollama stops a model before its JSON is closed.
         """
         self.next_messages.extend((message, as_structured_output) for message in messages)
+
+    def counts_tokens_next(self, *counts: tuple[int, int]) -> None:
+        """
+        Have Ollama count, for the next chat requests, one pair each, in order, these tokens read and written, which it
+        reports as prompt_eval_count and eval_count, then TOKEN_COUNTS again.
+        """
+        self.next_token_counts.extend(counts)
 
     def lacks(self, model: str) -> None:
         """
@@ -229,16 +252,17 @@ class FakeOllama:
         if self.next_messages:
             message, as_structured_output = self.next_messages.popleft()
             pieces = (message,)
+        token_counts = self.next_token_counts.popleft() if self.next_token_counts else TOKEN_COUNTS
         # Ollama streams unless the request says not to.
         if body.get("stream", True):
-            stream = _Stream(self, model, pieces, request)
+            stream = _Stream(self, model, pieces, token_counts, request)
             return httpx.Response(200, headers={"Content-Type": "application/x-ndjson"}, stream=stream)
         message = "".join(pieces)
         # Asked for a structured output, a model writes JSON that its schema allows: the message, in the property the
         # schema requires, such as a standalone question's question.
         asked_for_structured_output = "format" in body and as_structured_output
         content = json.dumps({body["format"]["required"][0]: message}) if asked_for_structured_output else message
-        return httpx.Response(200, json={**_reply(model, content), "done": True, "done_reason": "stop"})
+        return httpx.Response(200, json={**_reply(model, content), **_done(*token_counts)})
 
 
 def _not_found(model: str) -> httpx.Response:
@@ -253,6 +277,14 @@ def _reply(model: str, content: str) -> dict[str, Any]:
         "created_at": "2026-12-08T12:00:00.000000Z",
         "message": {"role": "assistant", "content": content},
     }
+
+
+def _done(read: int, written: int) -> dict[str, Any]:
+    """
+    What Ollama adds to a message written whole, or to the last line of a streamed one: that it is done, and the tokens
+    the model read and wrote, as prompt_eval_count and eval_count.
+    """
+    return {"done": True, "done_reason": "stop", "prompt_eval_count": read, "eval_count": written}
 
 
 def _line(message: dict[str, Any]) -> bytes:

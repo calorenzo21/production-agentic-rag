@@ -202,7 +202,9 @@ async def test_the_answer_is_the_free_text_its_model_wrote_from_the_request_stre
     ollama.writes("Attention", " weighs words", " [arXiv:2411.00001].")
 
     answer = (await client.post(ASK, json={"query": "attention"})).json()
-    await client.post(STREAM, json={"query": "attention"})
+    # With another top_k, which changes nothing with one Chunk indexed, as the same settings would be answered from the
+    # cache, without a model.
+    await client.post(STREAM, json={"query": "attention", "top_k": 4})
 
     # Without the course's structured output, whose JSON a model such as llama3.2:1b at times never closes, so that it
     # keeps writing until OLLAMA_TIMEOUT, where in free text it stops on its own.
@@ -314,7 +316,8 @@ async def test_a_question_without_a_conversation_starts_one_whose_id_comes_back_
 
     first = (await client.post(ASK, json={"query": "attention"})).json()
     follow_up = (await client.post(ASK, json={"query": "attention", "conversation_id": first["conversation_id"]})).json()
-    another = (await client.post(ASK, json={"query": "attention"})).json()
+    # Another question, as the same would be answered from the cache, without a model.
+    another = (await client.post(ASK, json={"query": "transformers"})).json()
 
     assert follow_up["conversation_id"] == first["conversation_id"] != another["conversation_id"]
     # The follow-up is rewritten, then its Answer written, with the first question and its Answer, and the other

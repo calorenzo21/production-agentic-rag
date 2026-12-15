@@ -5,9 +5,11 @@ security Deviation. README.md lists them.
 """
 
 import json
+import os
 import re
 import ssl
 import subprocess
+import time
 import tomllib
 from collections.abc import Iterator
 from pathlib import Path
@@ -22,13 +24,25 @@ from redis.retry import Retry
 
 REPOSITORY = Path(__file__).parents[2]
 ENV = dotenv_values(REPOSITORY / ".env")
+TEST_SETTINGS = dotenv_values(REPOSITORY / ".env.test")
 OPENSEARCH_URL = "https://localhost:9200"
 CERTIFICATE_AUTHORITY = ssl.create_default_context(cafile=REPOSITORY / "secrets/opensearch/ca.crt")
 APP_LOGIN = ("rag_app", ENV["OPENSEARCH_APP_PASSWORD"])
 
 
 def compose(*arguments: str, check: bool = True) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(["docker", "compose", *arguments], cwd=REPOSITORY, check=check, capture_output=True, text=True)
+    # pytest loads .env.test into the environment, where it takes precedence over .env for Compose too, so Redis's
+    # password and Langfuse's keys, which it empties, would fail compose.yml's check that they are set. Compose runs
+    # without every setting .env.test lists, even one the shell sets, so that it reads them from the stack's .env.
+    without_test_settings = {name: value for name, value in os.environ.items() if name not in TEST_SETTINGS}
+    return subprocess.run(
+        ["docker", "compose", *arguments],
+        cwd=REPOSITORY,
+        env=without_test_settings,
+        check=check,
+        capture_output=True,
+        text=True,
+    )
 
 
 def services() -> dict[str, dict]:
@@ -94,7 +108,7 @@ def test_langfuse_publishes_its_web_worker_and_object_storage_alone() -> None:
     }
 
 
-def test_the_api_reaches_the_database_opensearch_redis_and_native_ollama() -> None:
+def test_the_api_reaches_the_database_opensearch_redis_langfuse_and_native_ollama() -> None:
     response = httpx.get("http://localhost:8000/api/v1/health", timeout=10)
 
     assert response.status_code == 200
@@ -105,6 +119,8 @@ def test_the_api_reaches_the_database_opensearch_redis_and_native_ollama() -> No
     assert body["services"]["opensearch"]["status"] == "healthy"
     # Redis only answers a client that sends its password, so this proves the API sends the generated one.
     assert body["services"]["redis"]["status"] == "healthy"
+    # Langfuse refuses any keys but its project's, so this proves the API sends the generated ones, which it was set up with.
+    assert body["services"]["langfuse"]["status"] == "healthy"
     assert body["services"]["ollama"]["status"] == "healthy"
 
 
@@ -163,7 +179,8 @@ CONVERSATIONS = "http://localhost:8000/api/v1/conversations"
 def conversations_started() -> Iterator[set[str]]:
     """
     The ids of the Conversations the checks start, which the API deletes once they are done, whether or not they pass, so
-    that the smoke leaves none of them in rag_db, which it checks.
+    that the smoke leaves none of them in rag_db, which it checks, nor their first Answers in the cache, so that the next
+    smoke gets its real question's Answer written anew.
     """
     started: set[str] = set()
     yield started
@@ -218,22 +235,158 @@ def stream(question: dict[str, str]) -> list[dict]:
     return [json.loads(event.removeprefix("data: ")) for event in response.text.split("\n\n") if event]
 
 
-def test_a_follow_up_in_the_real_questions_conversation_gets_an_answer_and_a_search_query_of_its_own(
-    real_answer: dict, conversations_started: set[str]
-) -> None:
-    question = "What are their limitations?"
+FOLLOW_UP = "What are their limitations?"
 
-    # Through /stream, the interface's endpoint, so that each endpoint answers a real question against the native
-    # Ollama, as the real question goes through /ask.
-    sent = stream({"query": question, "conversation_id": real_answer["conversation_id"]})
 
-    first, last = sent[0], sent[-1]
+@pytest.fixture(scope="module")
+def streamed_follow_up(real_answer: dict, conversations_started: set[str]) -> list[dict]:
+    """
+    The events of a follow-up in the real question's Conversation, through /stream, the interface's endpoint, so that
+    each endpoint answers a real question against the native Ollama, as the real question goes through /ask.
+    """
+    sent = stream({"query": FOLLOW_UP, "conversation_id": real_answer["conversation_id"]})
+
     # Deleted too, should the follow-up have started a Conversation of its own.
-    conversations_started.add(first["conversation_id"])
+    conversations_started.add(sent[0]["conversation_id"])
+    return sent
+
+
+def test_a_follow_up_in_the_real_questions_conversation_gets_an_answer_and_a_search_query_of_its_own(
+    real_answer: dict, streamed_follow_up: list[dict]
+) -> None:
+    first, last = streamed_follow_up[0], streamed_follow_up[-1]
     assert first["conversation_id"] == real_answer["conversation_id"]
     assert (last.get("done"), bool(last.get("answer"))) == (True, True), last
     # The standalone question the model rewrote it into, as its words name nothing to search for.
-    assert first["search_query"] not in {question, real_answer["search_query"]}, first
+    assert first["search_query"] not in {FOLLOW_UP, real_answer["search_query"]}, first
+
+
+@pytest.fixture(scope="module")
+def answer_again(real_answer: dict, conversations_started: set[str]) -> dict:
+    """The real question's Answer when it is asked again, through /ask. Its Conversation is deleted once the checks are done."""
+    # Cached only when searched by words and meaning, as asked, so Jina embedded the question.
+    assert real_answer["search_mode"] == "hybrid", real_answer
+
+    response = ask({"query": real_answer["query"]})
+
+    assert response.status_code == 200, response.text
+    again: dict = response.json()
+    conversations_started.add(again["conversation_id"])
+    return again
+
+
+def test_the_real_question_asked_again_gets_its_answer_word_for_word_from_the_cache_in_a_new_conversation(
+    real_answer: dict, answer_again: dict
+) -> None:
+    assert answer_again["conversation_id"] != real_answer["conversation_id"]
+    # Word for word, with its Sources, which the native Ollama, at the course's temperature, would not write twice.
+    assert {**answer_again, "conversation_id": None} == {**real_answer, "conversation_id": None}
+
+
+def traced_question(answer: dict) -> dict | None:
+    """
+    The trace of the question that got the Answer, in its Conversation's session, read through Langfuse's public API with
+    the project's keys, with its observations, once Langfuse holds its end, which says whether it was a hit. None until
+    then.
+    """
+    keys = (ENV["LANGFUSE__PUBLIC_KEY"], ENV["LANGFUSE__SECRET_KEY"])
+    listed = httpx.get(
+        f"{LANGFUSE_URL}/api/public/traces", params={"sessionId": answer["conversation_id"]}, auth=keys, timeout=10
+    )
+    assert listed.status_code == 200, listed.text
+    for trace in listed.json()["data"]:
+        if trace["input"] == {"query": answer["query"]} and "cache_hit" in (trace["metadata"] or {}):
+            whole = httpx.get(f"{LANGFUSE_URL}/api/public/traces/{trace['id']}", auth=keys, timeout=10)
+            assert whole.status_code == 200, whole.text
+            traced: dict = whole.json()
+            return traced
+    return None
+
+
+def traced_questions(*answers: dict) -> list[dict]:
+    """The traces of the questions that got the Answers, as traced_question reads them, once Langfuse holds them all."""
+    # The API's SDK sends them within a second, and Langfuse's worker writes them within seconds more.
+    for _ in range(30):
+        traces = [traced_question(answer) for answer in answers]
+        if all(traces):
+            return [trace for trace in traces if trace]
+        time.sleep(2)
+
+    missing = [answer["conversation_id"] for answer, trace in zip(answers, traces, strict=True) if not trace]
+    raise AssertionError(f"No trace of the questions in Conversations {missing}")
+
+
+def test_the_real_question_and_its_hit_are_traced_in_langfuse_each_in_its_conversations_session(
+    real_answer: dict, answer_again: dict
+) -> None:
+    written, hit = traced_questions(real_answer, answer_again)
+
+    assert (written["sessionId"], written["userId"], written["metadata"]["cache_hit"]) == (
+        real_answer["conversation_id"],
+        None,
+        False,
+    )
+    assert (hit["sessionId"], hit["metadata"]["cache_hit"], hit["output"]["answer"]) == (
+        answer_again["conversation_id"],
+        True,
+        real_answer["answer"],
+    )
+    # Langfuse read the tokens the native Ollama counted for the Answer, which the API sends as the SDK v2's usage.
+    [generation] = [observation for observation in written["observations"] if observation["name"] == "llm_generation"]
+    assert generation["usageDetails"]["input"] > 0, generation
+    assert generation["usageDetails"]["output"] > 0, generation
+
+
+@pytest.fixture(scope="module")
+def streamed_again(real_answer: dict, conversations_started: set[str]) -> list[dict]:
+    """
+    The events of the real question when it is asked again, through /stream. Its Conversation is deleted once the checks
+    are done.
+    """
+    # Cached only when searched by words and meaning, as asked, so Jina embedded the question.
+    assert real_answer["search_mode"] == "hybrid", real_answer
+
+    sent = stream({"query": real_answer["query"]})
+
+    conversations_started.add(sent[0]["conversation_id"])
+    return sent
+
+
+def test_the_real_question_asked_again_through_stream_gets_its_answer_from_the_cache_in_one_piece(
+    real_answer: dict, streamed_again: list[dict]
+) -> None:
+    first, *pieces, last = streamed_again
+
+    assert first["conversation_id"] != real_answer["conversation_id"]
+    assert {**first, "conversation_id": None} == {
+        "sources": real_answer["sources"],
+        "chunks_used": real_answer["chunks_used"],
+        "search_mode": real_answer["search_mode"],
+        "search_query": real_answer["search_query"],
+        "conversation_id": None,
+    }
+    # Whole, in one piece, where the native Ollama streams an Answer in many.
+    assert (pieces, last) == ([{"chunk": real_answer["answer"]}], {"answer": real_answer["answer"], "done": True})
+
+
+def test_the_real_follow_up_and_hit_through_stream_are_traced_in_langfuse_each_in_its_conversations_session(
+    real_answer: dict, streamed_follow_up: list[dict], streamed_again: list[dict]
+) -> None:
+    follow_up, hit = traced_questions(
+        {"conversation_id": real_answer["conversation_id"], "query": FOLLOW_UP},
+        {"conversation_id": streamed_again[0]["conversation_id"], "query": real_answer["query"]},
+    )
+
+    assert (follow_up["metadata"]["cache_hit"], hit["metadata"]["cache_hit"], hit["output"]["answer"]) == (
+        False,
+        True,
+        real_answer["answer"],
+    )
+    # With the text streamed, and the tokens the native Ollama counted, which the last piece of its stream carries.
+    [generation] = [observation for observation in follow_up["observations"] if observation["name"] == "llm_generation"]
+    assert generation["output"] == streamed_follow_up[-1]["answer"], generation
+    assert generation["usageDetails"]["input"] > 0, generation
+    assert generation["usageDetails"]["output"] > 0, generation
 
 
 def test_the_api_names_ollama_model_as_the_default_among_the_models_native_ollama_has_that_can_write_an_answer() -> None:
@@ -438,7 +591,23 @@ def test_the_api_alone_receives_the_redis_settings_with_the_password_from_env() 
     assert receives_the_generated_password
 
 
-# Each of Langfuse's secrets in .env, with the services that use it, all of them Langfuse's.
+def test_the_api_alone_receives_the_langfuse_settings_with_the_keys_from_env() -> None:
+    expected = {name for name in dotenv_values(REPOSITORY / ".env.example") if name.startswith("LANGFUSE__")}
+    environments = {name: environment(service["ID"]) for name, service in services().items()}
+
+    assert expected
+    for name, variables in environments.items():
+        received = {variable for variable in variables if variable.startswith("LANGFUSE__")}
+        # Langfuse's own services included, which receive the keys under their own names.
+        assert received == (expected if name == "api" else set()), name
+    # Compared apart, as the keys are secrets, which a failed assertion on them would print.
+    keys = ("LANGFUSE__PUBLIC_KEY", "LANGFUSE__SECRET_KEY")
+    receives_the_generated_keys = all(environments["api"][key] == ENV[key] for key in keys)
+    assert receives_the_generated_keys
+
+
+# Each of Langfuse's secrets in .env, with the services that use it, all of them Langfuse's but the project's keys, which
+# the API sends traces with.
 LANGFUSE_SECRETS = {
     "LANGFUSE_NEXTAUTH_SECRET": {"langfuse"},
     "LANGFUSE_SALT": {"langfuse", "langfuse-worker"},
@@ -448,13 +617,12 @@ LANGFUSE_SECRETS = {
     "LANGFUSE_REDIS_PASSWORD": {"langfuse", "langfuse-worker", "langfuse-redis"},
     "LANGFUSE_MINIO_SECRET_KEY": {"langfuse", "langfuse-worker", "langfuse-minio"},
     "LANGFUSE_ADMIN_PASSWORD": {"langfuse"},
-    # Langfuse's alone until the API sends it traces.
-    "LANGFUSE__PUBLIC_KEY": {"langfuse"},
-    "LANGFUSE__SECRET_KEY": {"langfuse"},
+    "LANGFUSE__PUBLIC_KEY": {"langfuse", "api"},
+    "LANGFUSE__SECRET_KEY": {"langfuse", "api"},
 }
 
 
-def test_each_langfuse_secret_reaches_only_the_langfuse_services_that_use_it() -> None:
+def test_each_langfuse_secret_reaches_only_the_services_that_use_it() -> None:
     generated = {name for name, value in dotenv_values(REPOSITORY / ".env.example").items() if value == "generated-by-make-setup"}
     assert {name for name in generated if name.startswith("LANGFUSE")} == LANGFUSE_SECRETS.keys()
     environments = {name: environment(service["ID"]) for name, service in services().items()}

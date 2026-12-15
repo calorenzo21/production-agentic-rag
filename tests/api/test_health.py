@@ -1,17 +1,22 @@
 """
-The health check, through the API, against a real PostgreSQL, OpenSearch and Redis, all disposable, with Jina AI and Ollama
-faked at their HTTP edges. The Papers it counts are stored as the Ingestion stores them, then indexed with the indexing
-module, as the DAG indexes them, or else, when there are too many to index, their Chunks are written straight into the
-Index.
+The health check, through the API, against a real PostgreSQL, OpenSearch and Redis, all disposable, with Jina AI, Ollama
+and Langfuse faked at their HTTP edges. The Papers it counts are stored as the Ingestion stores them, then indexed with the
+indexing module, as the DAG indexes them, or else, when there are too many to index, their Chunks are written straight
+into the Index.
 """
 
 import asyncio
+from collections.abc import Iterator
 
+import pytest
 from httpx import AsyncClient
 from opensearchpy import OpenSearch, helpers
+from src.config import get_settings
 from src.db.interfaces.base import BaseDatabase
 
 from tests.api.hanging_server import HangingServer
+from tests.fake_langfuse import Failure as LangfuseFailure
+from tests.fake_langfuse import FakeLangfuse
 from tests.fake_ollama import Failure, FakeOllama
 from tests.papers import chunk_index, content, hold_and_index, paper, words
 
@@ -129,3 +134,66 @@ async def test_with_redis_hanging_the_health_check_answers_the_same_within_about
     # Redis was asked, and never answered.
     assert asked.is_set()
     assert (response.status_code, body["status"], body["services"]["redis"]["status"]) == (200, "degraded", "unhealthy")
+
+
+async def test_the_health_check_reports_langfuse_healthy_when_it_accepts_the_projects_keys(
+    tracing: FakeLangfuse, client: AsyncClient
+) -> None:
+    response = await client.get(HEALTH)
+
+    # The fake Langfuse refuses any keys but its project's, so the API reached it with those its settings hold.
+    assert response.json()["services"]["langfuse"] == {"status": "healthy", "message": "Connected successfully"}
+
+
+@pytest.mark.parametrize("failure", [LangfuseFailure.DOWN, LangfuseFailure.SERVER_ERROR], ids=["does not answer", "answers 500"])
+async def test_when_langfuse_fails_the_health_check_reports_it_unhealthy_and_the_status_degraded(
+    failure: LangfuseFailure, tracing: FakeLangfuse, client: AsyncClient
+) -> None:
+    tracing.keeps_failing(failure)
+
+    response = await client.get(HEALTH)
+
+    body = response.json()
+    # Degraded, as when Ollama is down, which still answers 200.
+    assert (response.status_code, body["status"], body["services"]["langfuse"]["status"]) == (200, "degraded", "unhealthy")
+
+
+@pytest.fixture
+def keys_langfuse_refuses(tracing: FakeLangfuse, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """The API holds a secret key that is not the project's, as when the project's keys were replaced in Langfuse."""
+    monkeypatch.setenv("LANGFUSE__SECRET_KEY", "sk-lf-not-the-projects")
+    get_settings.cache_clear()
+    yield
+    get_settings.cache_clear()
+
+
+async def test_when_langfuse_refuses_the_keys_the_health_check_reports_it_unhealthy_and_the_status_degraded(
+    keys_langfuse_refuses: None, client: AsyncClient
+) -> None:
+    response = await client.get(HEALTH)
+
+    body = response.json()
+    assert (response.status_code, body["status"], body["services"]["langfuse"]["status"]) == (200, "degraded", "unhealthy")
+
+
+@pytest.fixture(
+    params=[{"LANGFUSE__ENABLED": "false"}, {"LANGFUSE__PUBLIC_KEY": ""}, {"LANGFUSE__SECRET_KEY": ""}],
+    ids=["disabled", "missing the public key", "missing the secret key"],
+)
+def tracing_off(request: pytest.FixtureRequest, tracing: FakeLangfuse, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Tracing off, though the other settings would turn it on with the keys the fake Langfuse accepts."""
+    for name, value in request.param.items():
+        monkeypatch.setenv(name, value)
+    get_settings.cache_clear()
+    yield
+    get_settings.cache_clear()
+
+
+async def test_with_tracing_off_the_health_check_reports_langfuse_off_without_degrading_the_status(
+    tracing_off: None, client: AsyncClient
+) -> None:
+    response = await client.get(HEALTH)
+
+    body = response.json()
+    # Every other service is healthy, so the status would be degraded by Langfuse alone.
+    assert (body["status"], body["services"]["langfuse"]["status"]) == ("ok", "off")

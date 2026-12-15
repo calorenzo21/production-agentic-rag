@@ -5,7 +5,7 @@ from typing import Any
 from fastapi import APIRouter
 from sqlalchemy import text
 
-from ..dependencies import CacheDep, DatabaseDep, OllamaDep, OpenSearchDep, SettingsDep
+from ..dependencies import CacheDep, DatabaseDep, LangfuseDep, OllamaDep, OpenSearchDep, SettingsDep
 from ..schemas.api.health import HealthResponse, ServiceStatus
 
 router = APIRouter()
@@ -18,6 +18,7 @@ async def health_check(
     opensearch_client: OpenSearchDep,
     ollama_client: OllamaDep,
     cache_client: CacheDep,
+    langfuse_tracer: LangfuseDep,
 ) -> HealthResponse:
     """Comprehensive health check endpoint for monitoring and load balancer probes.
 
@@ -92,6 +93,18 @@ async def health_check(
     except Exception as e:
         services["redis"] = ServiceStatus(status="unhealthy", message=str(e))
         overall_status = "degraded"
+
+    # Not in the course's. Whether Langfuse answers and accepts the project's keys, which the SDK checks by asking
+    # Langfuse's public API for their project. The SDK's call blocks, so it runs in a worker thread too. With tracing off,
+    # nothing needs Langfuse, so it does not degrade the status (README.md).
+    def _check_langfuse(langfuse: Any) -> ServiceStatus:
+        langfuse.auth_check()
+        return ServiceStatus(status="healthy", message="Connected successfully")
+
+    if langfuse_tracer.client is None:
+        services["langfuse"] = ServiceStatus(status="off", message="Tracing disabled or missing credentials")
+    else:
+        await asyncio.to_thread(_check_service, "langfuse", _check_langfuse, langfuse_tracer.client)
 
     return HealthResponse(
         status=overall_status,
