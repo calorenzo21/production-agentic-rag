@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 from collections.abc import AsyncGenerator, Sequence
+from dataclasses import dataclass
 from typing import Any
 
 import httpx
@@ -12,6 +13,25 @@ from src.schemas.ollama import StandaloneQuestion
 from src.services.ollama.prompts import RAGPromptBuilder
 
 logger = logging.getLogger(__name__)
+
+
+# Not in the course, whose client returns the text alone, so that no trace records the tokens a model read and wrote
+# (README.md).
+@dataclass(frozen=True)
+class ChatReply:
+    """
+    What a model wrote in reply to a chat's messages, with how many tokens it read and wrote, as Ollama counts them:
+    prompt_eval_count and eval_count, each None when Ollama does not report it.
+    """
+
+    text: str
+    prompt_eval_count: int | None
+    eval_count: int | None
+
+    @classmethod
+    def of(cls, response: dict[str, Any], text: str) -> "ChatReply":
+        """The reply that Ollama's response to a chat request holds, with the text the client read from it."""
+        return cls(text=text, prompt_eval_count=response.get("prompt_eval_count"), eval_count=response.get("eval_count"))
 
 
 def named_as_ollama_lists(model: str) -> str:
@@ -271,20 +291,22 @@ class OllamaClient:
         except Exception as e:
             raise OllamaException(f"Error in streaming chat: {e}") from e
 
-    async def rewrite_as_standalone_question(self, question: str, history: Sequence[dict[str, str]], model: str) -> str:
+    async def rewrite_as_standalone_question(self, messages: list[dict[str, str]], model: str) -> ChatReply:
         """
         Have a model rewrite a follow-up, with the Conversation's earlier questions and Answers, into a standalone question,
         which the Search uses, as the follow-up's words, such as its pronouns, match nothing useful in the Index. Not in the
         course, which answers each question on its own (README.md).
 
         Args:
-            question: The follow-up, as written
-            history: The Conversation's earlier questions and Answers, as user and assistant messages
+            messages: The chat's messages that ask for the rewrite, which the prompt builder's
+                create_standalone_question_messages builds from the follow-up, as written, and the Conversation's earlier
+                questions and Answers, so that its caller can trace what the model read
             model: Model to use for the rewrite: the question's own
 
         Returns:
             The standalone question, without the blank space around it, so empty when the model writes none, or writes
-            JSON that holds none, as when Ollama stops it before its JSON is closed
+            JSON that holds none, as when Ollama stops it before its JSON is closed, with the tokens the model read and
+            wrote
 
         Raises:
             OllamaModelNotFound: Ollama does not have the model
@@ -297,7 +319,7 @@ class OllamaClient:
         # written.
         response = await self.chat(
             model=model,
-            messages=self.prompt_builder.create_standalone_question_messages(question, history),
+            messages=messages,
             format=StandaloneQuestion.model_json_schema(),
             options={"temperature": 0, "num_ctx": self.num_ctx, "num_predict": 128},
         )
@@ -305,40 +327,34 @@ class OllamaClient:
             rewrite = StandaloneQuestion.model_validate_json(response.get("message", {}).get("content", ""))
         except ValidationError:
             logger.warning("The rewrite of a follow-up holds no standalone question")
-            return ""
-        return rewrite.question.strip()
+            return ChatReply.of(response, "")
+        return ChatReply.of(response, rewrite.question.strip())
 
-    async def generate_rag_answer(
-        self,
-        query: str,
-        chunks: list[dict[str, Any]],
-        model: str = "llama3.2",
-        history: Sequence[dict[str, str]] = (),
-    ) -> str:
+    async def generate_rag_answer(self, messages: list[dict[str, str]], model: str = "llama3.2") -> ChatReply:
         """
         Generate a RAG answer using retrieved chunks.
 
         Args:
-            query: User's question
-            chunks: Retrieved document chunks with metadata
+            messages: The chat's messages that hold the retrieved chunks and the question, which the prompt builder's
+                create_rag_messages builds, with the Conversation's earlier questions and Answers. The course's takes the
+                question and the chunks, and builds its prompt itself, so that /ask builds a second one to trace it
+                (README.md).
             model: Model to use for generation
-            history: The Conversation's earlier questions and Answers, as user and assistant messages, which the course
-                does not have, as it answers each question on its own (README.md)
 
         Returns:
             The Answer's text, as the model wrote it, where the course's returns its structured output, whose answer alone
-            /ask keeps (README.md)
+            /ask keeps, with the tokens the model read and wrote, which the course's leaves out (README.md)
 
         Raises:
             OllamaModelNotFound: Ollama does not have the model
             OllamaException: Ollama does not answer, or fails, or the model writes nothing
         """
         try:
-            response = await self.chat(**self._answer_request(query, chunks, model, history))
+            response = await self.chat(**self._answer_request(messages, model))
 
             content: str = response.get("message", {}).get("content", "")
             if content:
-                return content
+                return ChatReply.of(response, content)
             else:
                 raise OllamaException("No response generated from Ollama")
 
@@ -377,14 +393,13 @@ class OllamaClient:
         """
         # Its failures come as they are, where the course's wraps them in another, so that a model Ollama does not have is
         # told apart (README.md).
-        async for chunk in self.chat_stream(**self._answer_request(query, chunks, model, history)):
+        messages = self.prompt_builder.create_rag_messages(query, chunks, history)
+        async for chunk in self.chat_stream(**self._answer_request(messages, model)):
             text: str = chunk.get("message", {}).get("content", "")
             if text:
                 yield text
 
-    def _answer_request(
-        self, query: str, chunks: list[dict[str, Any]], model: str, history: Sequence[dict[str, str]]
-    ) -> dict[str, Any]:
+    def _answer_request(self, messages: list[dict[str, str]], model: str) -> dict[str, Any]:
         """
         The request that has a model write an Answer, the same for /ask and /stream but for streaming: free text, where the
         course's /ask asks for structured output, whose JSON a model may never close, so that it keeps writing until the
@@ -394,7 +409,7 @@ class OllamaClient:
         """
         return {
             "model": model,
-            "messages": self.prompt_builder.create_rag_messages(query, chunks, history),
+            "messages": messages,
             "options": {"temperature": 0.7, "top_p": 0.9, "num_ctx": self.num_ctx},
         }
 

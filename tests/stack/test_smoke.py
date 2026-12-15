@@ -8,6 +8,7 @@ import json
 import re
 import ssl
 import subprocess
+import time
 import tomllib
 from collections.abc import Iterator
 from pathlib import Path
@@ -239,9 +240,9 @@ def test_a_follow_up_in_the_real_questions_conversation_gets_an_answer_and_a_sea
     assert first["search_query"] not in {question, real_answer["search_query"]}, first
 
 
-def test_the_real_question_asked_again_gets_its_answer_word_for_word_from_the_cache_in_a_new_conversation(
-    real_answer: dict, conversations_started: set[str]
-) -> None:
+@pytest.fixture(scope="module")
+def answer_again(real_answer: dict, conversations_started: set[str]) -> dict:
+    """The real question's Answer when it is asked again, through /ask. Its Conversation is deleted once the checks are done."""
     # Cached only when searched by words and meaning, as asked, so Jina embedded the question.
     assert real_answer["search_mode"] == "hybrid", real_answer
 
@@ -250,9 +251,63 @@ def test_the_real_question_asked_again_gets_its_answer_word_for_word_from_the_ca
     assert response.status_code == 200, response.text
     again: dict = response.json()
     conversations_started.add(again["conversation_id"])
-    assert again["conversation_id"] != real_answer["conversation_id"]
+    return again
+
+
+def test_the_real_question_asked_again_gets_its_answer_word_for_word_from_the_cache_in_a_new_conversation(
+    real_answer: dict, answer_again: dict
+) -> None:
+    assert answer_again["conversation_id"] != real_answer["conversation_id"]
     # Word for word, with its Sources, which the native Ollama, at the course's temperature, would not write twice.
-    assert {**again, "conversation_id": None} == {**real_answer, "conversation_id": None}
+    assert {**answer_again, "conversation_id": None} == {**real_answer, "conversation_id": None}
+
+
+def traced_question(answer: dict) -> dict | None:
+    """
+    The trace of the question that got the Answer, in its Conversation's session, read through Langfuse's public API with
+    the project's keys, with its observations, once Langfuse holds its end, which says whether it was a hit. None until
+    then.
+    """
+    keys = (ENV["LANGFUSE__PUBLIC_KEY"], ENV["LANGFUSE__SECRET_KEY"])
+    listed = httpx.get(
+        f"{LANGFUSE_URL}/api/public/traces", params={"sessionId": answer["conversation_id"]}, auth=keys, timeout=10
+    )
+    assert listed.status_code == 200, listed.text
+    for trace in listed.json()["data"]:
+        if trace["input"] == {"query": answer["query"]} and "cache_hit" in (trace["metadata"] or {}):
+            whole = httpx.get(f"{LANGFUSE_URL}/api/public/traces/{trace['id']}", auth=keys, timeout=10)
+            assert whole.status_code == 200, whole.text
+            traced: dict = whole.json()
+            return traced
+    return None
+
+
+def test_the_real_question_and_its_hit_are_traced_in_langfuse_each_in_its_conversations_session(
+    real_answer: dict, answer_again: dict
+) -> None:
+    # The API's SDK sends them within a second, and Langfuse's worker writes them within seconds more.
+    for _ in range(30):
+        written, hit = traced_question(real_answer), traced_question(answer_again)
+        if written and hit:
+            break
+        time.sleep(2)
+
+    assert written, f"No trace of the question in Conversation {real_answer['conversation_id']}"
+    assert hit, f"No trace of the question in Conversation {answer_again['conversation_id']}"
+    assert (written["sessionId"], written["userId"], written["metadata"]["cache_hit"]) == (
+        real_answer["conversation_id"],
+        None,
+        False,
+    )
+    assert (hit["sessionId"], hit["metadata"]["cache_hit"], hit["output"]["answer"]) == (
+        answer_again["conversation_id"],
+        True,
+        real_answer["answer"],
+    )
+    # Langfuse read the tokens the native Ollama counted for the Answer, which the API sends as the SDK v2's usage.
+    [generation] = [observation for observation in written["observations"] if observation["name"] == "llm_generation"]
+    assert generation["usageDetails"]["input"] > 0, generation
+    assert generation["usageDetails"]["output"] > 0, generation
 
 
 def test_the_real_question_asked_again_through_stream_gets_its_answer_from_the_cache_in_one_piece(

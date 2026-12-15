@@ -13,6 +13,9 @@ import httpx
 AN_ANSWER_IN_PIECES = ("An Answer", " written from", " the Chunks", " [arXiv:2411.00001].")
 # When the native Ollama's model runner fails mid-Answer, Ollama writes this, with its detail, as the stream's last line.
 RUNNER_FAILED = "an error was encountered while running the model: unexpected EOF"
+# The tokens a model reads and writes for a message, as Ollama counts them, prompt_eval_count and eval_count, unless the
+# test chose others.
+TOKEN_COUNTS = (512, 64)
 
 
 class Failure(Enum):
@@ -96,7 +99,8 @@ class FakeOllama:
     and through /api/show, it tells each one's capabilities, which the test chose, but for a model it lacks. It fails the
     next requests, or every request, or those to one path, once the test says so, though /api/version only when it is
     down, until the test says it recovers, breaks off or stalls every stream once the test says so, and keeps the body of
-    each chat request it received.
+    each chat request it received. With a message written whole, it reports how many tokens the model read and wrote, as
+    the native Ollama does, the counts the test chose for that request, or else the same for every request.
     """
 
     def __init__(self) -> None:
@@ -104,6 +108,8 @@ class FakeOllama:
         # The messages the next chat requests' models write, one each, in order, before the Answer again, each with whether
         # it is written as the structured output the request asks for.
         self.next_messages: deque[tuple[str, bool]] = deque()
+        # The tokens read and written of the next chat requests, one pair each, in order, before TOKEN_COUNTS again.
+        self.next_token_counts: deque[tuple[int, int]] = deque()
         self.lacking: set[str] = set()
         # The models Ollama lists, in the order it lists them, each with its capabilities.
         self.listed: dict[str, tuple[str, ...]] = {}
@@ -134,6 +140,13 @@ class FakeOllama:
         it is, whatever the request asks for, as when Ollama stops a model before its JSON is closed.
         """
         self.next_messages.extend((message, as_structured_output) for message in messages)
+
+    def counts_tokens_next(self, *counts: tuple[int, int]) -> None:
+        """
+        Have Ollama count, for the next chat requests, one pair each, in order, these tokens read and written, which it
+        reports as prompt_eval_count and eval_count, then TOKEN_COUNTS again.
+        """
+        self.next_token_counts.extend(counts)
 
     def lacks(self, model: str) -> None:
         """
@@ -238,7 +251,17 @@ class FakeOllama:
         # schema requires, such as a standalone question's question.
         asked_for_structured_output = "format" in body and as_structured_output
         content = json.dumps({body["format"]["required"][0]: message}) if asked_for_structured_output else message
-        return httpx.Response(200, json={**_reply(model, content), "done": True, "done_reason": "stop"})
+        read, written = self.next_token_counts.popleft() if self.next_token_counts else TOKEN_COUNTS
+        return httpx.Response(
+            200,
+            json={
+                **_reply(model, content),
+                "done": True,
+                "done_reason": "stop",
+                "prompt_eval_count": read,
+                "eval_count": written,
+            },
+        )
 
 
 def _not_found(model: str) -> httpx.Response:

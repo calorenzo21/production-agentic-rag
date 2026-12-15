@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+import time
 from collections.abc import AsyncGenerator
 from typing import Any
 from uuid import UUID, uuid4
@@ -8,13 +9,14 @@ from uuid import UUID, uuid4
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse
 from src.db.interfaces.base import BaseDatabase
-from src.dependencies import CacheDep, DatabaseDep, EmbeddingsDep, OllamaDep, OpenSearchDep, SettingsDep
+from src.dependencies import CacheDep, DatabaseDep, EmbeddingsDep, LangfuseDep, OllamaDep, OpenSearchDep, SettingsDep
 from src.exceptions import CacheUnavailable, ConversationNotFound, OllamaException, OllamaModelNotFound, OpenSearchException
 from src.models.conversation import Answer
 from src.repositories.conversation import ConversationRepository
 from src.schemas.api.ask import AskRequest, AskResponse, Source
 from src.services.cache.client import CacheClient, CachedResponse
 from src.services.embeddings.jina_client import JinaEmbeddingsClient
+from src.services.langfuse.tracer import RAGTracer
 from src.services.ollama.client import OllamaClient
 from src.services.opensearch.client import OpenSearchClient
 
@@ -34,10 +36,13 @@ async def _prepare_chunks_and_sources(
     search_query: str,
     opensearch_client: OpenSearchClient,
     embeddings_service: JinaEmbeddingsClient,
+    rag_tracer: RAGTracer,
+    trace: Any = None,
 ) -> tuple[list[dict[str, Any]], list[Source], str]:
     """
     Shared function to prepare chunks and sources for RAG, from a Search for search_query, where the course's searches for
-    the question as written (README.md).
+    the question as written (README.md). The embedding and the Search are traced as the course's are, in the question's
+    trace, which /stream does not give yet (#99).
     """
     # Generate query embedding for hybrid search if enabled
     query_embedding = None
@@ -45,7 +50,8 @@ async def _prepare_chunks_and_sources(
 
     if request.use_hybrid:
         try:
-            query_embedding = await embeddings_service.embed_query(search_query)
+            with rag_tracer.trace_embedding(trace, search_query):
+                query_embedding = await embeddings_service.embed_query(search_query)
             search_mode = "hybrid"
             logger.info("Generated query embedding for hybrid search")
         except Exception as e:
@@ -56,39 +62,47 @@ async def _prepare_chunks_and_sources(
     # Retrieve top-k chunks
     logger.info(f"Retrieving top {request.top_k} chunks for query: '{search_query}'")
 
-    # Unlike the course's, in a worker thread, so that while the Search waits for OpenSearch, the worker's other requests
-    # do not wait with it (README.md). Like the course's, it returns every Chunk that matches, several of a Paper too.
-    search_results = await asyncio.to_thread(
-        opensearch_client.search_unified,
-        query=search_query,
-        query_embedding=query_embedding,
-        size=request.top_k,
-        from_=0,
-        categories=request.categories,
-        use_hybrid=request.use_hybrid and query_embedding is not None,
-        min_score=0.0,
-    )
+    # Search with tracing
+    with rag_tracer.trace_search(trace, search_query, request.top_k) as search_span:
+        # Unlike the course's, in a worker thread, so that while the Search waits for OpenSearch, the worker's other
+        # requests do not wait with it (README.md). Like the course's, it returns every Chunk that matches, several of a
+        # Paper too.
+        search_results = await asyncio.to_thread(
+            opensearch_client.search_unified,
+            query=search_query,
+            query_embedding=query_embedding,
+            size=request.top_k,
+            from_=0,
+            categories=request.categories,
+            use_hybrid=request.use_hybrid and query_embedding is not None,
+            min_score=0.0,
+        )
 
-    # Extract chunks with minimal data for LLM
-    chunks = []
-    # Each Paper once, from its first Chunk, which is its best, as the hits are ranked. The course's sources come from a
-    # set, so in random order (README.md).
-    sources: dict[str, Source] = {}
+        # Extract chunks with minimal data for LLM
+        chunks = []
+        arxiv_ids = []
+        # Each Paper once, from its first Chunk, which is its best, as the hits are ranked. The course's sources come from
+        # a set, so in random order (README.md).
+        sources: dict[str, Source] = {}
 
-    for hit in search_results.get("hits", []):
-        arxiv_id = hit.get("arxiv_id", "")
+        for hit in search_results.get("hits", []):
+            arxiv_id = hit.get("arxiv_id", "")
 
-        # Build minimal chunk for LLM (only content + arxiv_id)
-        chunk_data = {
-            "arxiv_id": arxiv_id,
-            "chunk_text": hit.get("chunk_text", hit.get("abstract", "")),
-        }
-        chunks.append(chunk_data)
+            # Build minimal chunk for LLM (only content + arxiv_id)
+            chunk_data = {
+                "arxiv_id": arxiv_id,
+                "chunk_text": hit.get("chunk_text", hit.get("abstract", "")),
+            }
+            chunks.append(chunk_data)
 
-        # The Paper, with the title and the PDF link its Chunk holds: the PDF of the Version held. The course's builds a
-        # link from the arXiv ID, which leads to arXiv's latest Version (README.md).
-        if arxiv_id:
-            sources.setdefault(arxiv_id, Source(arxiv_id=arxiv_id, title=hit["title"], pdf_url=hit["pdf_url"]))
+            # The Paper, with the title and the PDF link its Chunk holds: the PDF of the Version held. The course's builds
+            # a link from the arXiv ID, which leads to arXiv's latest Version (README.md).
+            if arxiv_id:
+                arxiv_ids.append(arxiv_id)
+                sources.setdefault(arxiv_id, Source(arxiv_id=arxiv_id, title=hit["title"], pdf_url=hit["pdf_url"]))
+
+        # End search span with essential metadata
+        rag_tracer.end_search(search_span, chunks, arxiv_ids, search_results.get("total", 0))
 
     return chunks, list(sources.values()), search_mode
 
@@ -118,12 +132,19 @@ async def _history(database: BaseDatabase, conversation_id: UUID | None, count: 
     return await asyncio.to_thread(read)
 
 
-async def _search_query(ollama_client: OllamaClient, request: AskRequest, history: list[dict[str, str]]) -> str:
+async def _search_query(
+    ollama_client: OllamaClient,
+    request: AskRequest,
+    history: list[dict[str, str]],
+    rag_tracer: RAGTracer,
+    trace: Any = None,
+) -> str:
     """
     The question the Search uses: for a follow-up, the standalone question that the question's model rewrites it into,
     with the history, as its words, such as its pronouns, match nothing useful in the Index, or the question as written
     when the rewrite comes back empty. A Conversation's first question is searched as written. Not in the course, which
-    answers each question on its own (README.md).
+    answers each question on its own (README.md). The rewrite is a generation of the question's trace, which /stream does
+    not give yet (#99).
 
     Raises:
         OllamaModelNotFound: Ollama does not have the question's model
@@ -131,7 +152,11 @@ async def _search_query(ollama_client: OllamaClient, request: AskRequest, histor
     """
     if not history:
         return request.query
-    return await ollama_client.rewrite_as_standalone_question(request.query, history, request.model) or request.query
+    messages = ollama_client.prompt_builder.create_standalone_question_messages(request.query, history)
+    with rag_tracer.trace_rewrite(trace, request.model, messages) as generation:
+        rewrite = await ollama_client.rewrite_as_standalone_question(messages, request.model)
+        rag_tracer.end_generation(generation, rewrite)
+    return rewrite.text or request.query
 
 
 async def _save_answer(
@@ -185,14 +210,15 @@ async def _read_cache(cache_client: CacheClient, request: AskRequest) -> tuple[C
         return None, False
 
 
-async def _answer_from_cache(database: BaseDatabase, request: AskRequest, cached_response: CachedResponse) -> AskResponse:
+async def _answer_from_cache(
+    database: BaseDatabase, request: AskRequest, conversation_id: UUID, cached_response: CachedResponse
+) -> AskResponse:
     """
     The response to a Conversation's first question from the cache, without an embedding, a Search or a generation. Its
-    Answer starts a new Conversation, saved as a written Answer is, with the question as written as its standalone
-    question, the settings asked for and the cached search_mode, so that nothing tells it from a written Answer. The
-    course's returns the cached response, which here holds no conversation_id (README.md).
+    Answer starts a new Conversation, of that id, saved as a written Answer is, with the question as written as its
+    standalone question, the settings asked for and the cached search_mode, so that nothing tells it from a written
+    Answer. The course's returns the cached response, which here holds no conversation_id (README.md).
     """
-    conversation_id = uuid4()
     await _save_answer(
         database,
         request,
@@ -232,6 +258,7 @@ async def ask_question(
     database: DatabaseDep,
     settings: SettingsDep,
     cache_client: CacheDep,
+    langfuse_tracer: LangfuseDep,
 ) -> AskResponse:
     """
     RAG endpoint for question answering.
@@ -240,79 +267,106 @@ async def ask_question(
     2. Passes chunks to LLM with prompt template
     3. Returns structured answer with sources
     """
-    # Unlike the course's, it checks neither OpenSearch's health nor Ollama's before each question: a failure of either
-    # tells instead. And no response holds the exception's text, which the course's 500 does (README.md).
-    try:
-        # Check exact cache first, for a Conversation's first question alone (README.md).
-        cached_response, may_cache = await _read_cache(cache_client, request)
-        if cached_response is not None:
-            logger.info("Returning cached response for exact query match")
-            return await _answer_from_cache(database, request, cached_response)
+    rag_tracer = RAGTracer(langfuse_tracer)
+    start_time = time.time()
+    # The Conversation the question continues, or a new one, which exists once its first Answer is saved. Chosen before
+    # the question's trace starts, as its session (README.md).
+    conversation_id = request.conversation_id or uuid4()
 
-        # Unlike the course's, which answers each question on its own, the question belongs to a Conversation, whose
-        # earlier questions and Answers the Answer is written with, read before the Search, so that a Conversation that
-        # does not exist costs none (README.md).
-        history = await _history(database, request.conversation_id, settings.ollama_history_answers)
-        # A follow-up is searched by the standalone question its model rewrites it into, with that history (README.md).
-        search_query = await _search_query(ollama_client, request, history)
+    with rag_tracer.trace_request(request, conversation_id) as trace:
+        # Unlike the course's, it checks neither OpenSearch's health nor Ollama's before each question: a failure of either
+        # tells instead. And no response holds the exception's text, which the course's 500 does (README.md).
+        try:
+            # Check exact cache first, for a Conversation's first question alone (README.md).
+            cached_response, may_cache = await _read_cache(cache_client, request)
+            if cached_response is not None:
+                logger.info("Returning cached response for exact query match")
+                with rag_tracer.trace_save(trace, conversation_id):
+                    response = await _answer_from_cache(database, request, conversation_id, cached_response)
+                # Marked as a hit, with its Answer, where the course's leaves the trace without an output (README.md).
+                rag_tracer.end_request(trace, request, response, time.time() - start_time, cache_hit=True)
+                return response
 
-        # Prepare chunks and sources using shared function
-        chunks, sources, search_mode = await _prepare_chunks_and_sources(
-            request, search_query, opensearch_client, embeddings_service
-        )
+            # Unlike the course's, which answers each question on its own, the question belongs to a Conversation, whose
+            # earlier questions and Answers the Answer is written with, read before the Search, so that a Conversation that
+            # does not exist costs none (README.md).
+            with rag_tracer.trace_history(trace, request.conversation_id) as history_span:
+                history = await _history(database, request.conversation_id, settings.ollama_history_answers)
+                rag_tracer.end_history(history_span, history)
+            # A follow-up is searched by the standalone question its model rewrites it into, with that history (README.md).
+            search_query = await _search_query(ollama_client, request, history, rag_tracer, trace)
 
-        if chunks:
-            logger.info(f"Retrieved {len(chunks)} chunks, generating answer with {request.model}")
-
-            # Generate answer using LLM, as free text, where the course's keeps the answer of its structured output (README.md)
-            text = await ollama_client.generate_rag_answer(
-                query=request.query, chunks=chunks, model=request.model, history=history
+            # Prepare chunks and sources using shared function
+            chunks, sources, search_mode = await _prepare_chunks_and_sources(
+                request, search_query, opensearch_client, embeddings_service, rag_tracer, trace
             )
-        else:
-            logger.warning(f"No chunks found for query: {search_query}")
-            text = NO_CHUNK_ANSWER
 
-        # The Conversation the question continues, or a new one, which exists once its first Answer is saved.
-        conversation_id = request.conversation_id or uuid4()
-        # Once complete, the no-Chunk Answer too, as it is what the researcher sees. A failure before leaves the
-        # Conversation as it was, and a failed first question leaves none (README.md).
-        await _save_answer(
-            database, request, conversation_id, text=text, sources=sources, search_mode=search_mode, search_query=search_query
-        )
+            if chunks:
+                logger.info(f"Retrieved {len(chunks)} chunks, generating answer with {request.model}")
 
-        # Prepare response using pre-built sources
-        response = AskResponse(
-            query=request.query,
-            answer=text,
-            sources=sources,  # Use sources from search results
-            chunks_used=len(chunks),
-            search_mode=search_mode,
-            search_query=search_query,
-            conversation_id=conversation_id,
-        )
+                # Build prompt: the chat's messages the model is sent, which the course's builds a second time only to
+                # trace it (README.md).
+                with rag_tracer.trace_prompt_construction(trace, chunks) as prompt_span:
+                    messages = ollama_client.prompt_builder.create_rag_messages(request.query, chunks, history)
+                    rag_tracer.end_prompt(prompt_span, messages)
 
-        # Store response in exact match cache, once saved (README.md).
-        if may_cache and _cacheable(request, response):
-            await cache_client.store_response(request, response)
+                # Generate answer using LLM, as free text, where the course's keeps the answer of its structured output
+                # (README.md)
+                with rag_tracer.trace_generation(trace, request.model, messages) as generation:
+                    reply = await ollama_client.generate_rag_answer(messages, model=request.model)
+                    rag_tracer.end_generation(generation, reply)
+                text = reply.text
+            else:
+                logger.warning(f"No chunks found for query: {search_query}")
+                text = NO_CHUNK_ANSWER
 
-        logger.info(f"Successfully generated answer for query: '{request.query}'")
-        return response
+            # Once complete, the no-Chunk Answer too, as it is what the researcher sees. A failure before leaves the
+            # Conversation as it was, and a failed first question leaves none (README.md).
+            with rag_tracer.trace_save(trace, conversation_id):
+                await _save_answer(
+                    database,
+                    request,
+                    conversation_id,
+                    text=text,
+                    sources=sources,
+                    search_mode=search_mode,
+                    search_query=search_query,
+                )
 
-    except ConversationNotFound as e:
-        raise HTTPException(status_code=404, detail="Conversation not found") from e
-    except OpenSearchException as e:
-        logger.error(f"Search error in ask endpoint: {e}")
-        raise HTTPException(status_code=503, detail="Search service is currently unavailable") from e
-    except OllamaModelNotFound as e:
-        logger.warning(f"Ollama does not have the model asked for: {e}")
-        raise HTTPException(status_code=422, detail=f"Ollama does not have the model {e.model!r}") from e
-    except OllamaException as e:
-        logger.error(f"Generation error in ask endpoint: {e}")
-        raise HTTPException(status_code=503, detail="LLM service is currently unavailable") from e
-    except Exception as e:
-        # With its traceback, as the caller no longer gets the exception's text.
-        logger.exception("Error in ask endpoint")
-        raise HTTPException(status_code=500, detail="Failed to process question") from e
+            # Prepare response using pre-built sources
+            response = AskResponse(
+                query=request.query,
+                answer=text,
+                sources=sources,  # Use sources from search results
+                chunks_used=len(chunks),
+                search_mode=search_mode,
+                search_query=search_query,
+                conversation_id=conversation_id,
+            )
+
+            # Store response in exact match cache, once saved (README.md).
+            if may_cache and _cacheable(request, response):
+                await cache_client.store_response(request, response)
+
+            rag_tracer.end_request(trace, request, response, time.time() - start_time, cache_hit=False)
+            logger.info(f"Successfully generated answer for query: '{request.query}'")
+            return response
+
+        except ConversationNotFound as e:
+            raise HTTPException(status_code=404, detail="Conversation not found") from e
+        except OpenSearchException as e:
+            logger.error(f"Search error in ask endpoint: {e}")
+            raise HTTPException(status_code=503, detail="Search service is currently unavailable") from e
+        except OllamaModelNotFound as e:
+            logger.warning(f"Ollama does not have the model asked for: {e}")
+            raise HTTPException(status_code=422, detail=f"Ollama does not have the model {e.model!r}") from e
+        except OllamaException as e:
+            logger.error(f"Generation error in ask endpoint: {e}")
+            raise HTTPException(status_code=503, detail="LLM service is currently unavailable") from e
+        except Exception as e:
+            # With its traceback, as the caller no longer gets the exception's text.
+            logger.exception("Error in ask endpoint")
+            raise HTTPException(status_code=500, detail="Failed to process question") from e
 
 
 @stream_router.post("/stream")
@@ -324,8 +378,11 @@ async def ask_question_stream(
     database: DatabaseDep,
     settings: SettingsDep,
     cache_client: CacheDep,
+    langfuse_tracer: LangfuseDep,
 ) -> StreamingResponse:
     """Streaming RAG endpoint - returns answer as it's generated."""
+    # Its steps are given no trace, as /stream is not traced yet (#99).
+    rag_tracer = RAGTracer(langfuse_tracer)
     # Unlike the course's, the Search and the wait for Ollama's first piece of text happen before the stream opens, as
     # does a follow-up's rewrite, so that a failure of any answers with an HTTP status, where the course's answers 200 and
     # tells of it in an event.
@@ -337,17 +394,18 @@ async def ask_question_stream(
         cached_response, may_cache = await _read_cache(cache_client, request)
         if cached_response is not None:
             logger.info("Returning cached response for exact streaming query match")
-            return _event_stream(_events_of(await _answer_from_cache(database, request, cached_response)))
+            # In a new Conversation, as only a Conversation's first question reads the cache.
+            return _event_stream(_events_of(await _answer_from_cache(database, request, uuid4(), cached_response)))
 
         # As /ask's, the question belongs to a Conversation, whose earlier questions and Answers the Answer is written
         # with, read before the Search, so that a Conversation that does not exist costs none (README.md).
         history = await _history(database, request.conversation_id, settings.ollama_history_answers)
         # As /ask's, a follow-up is searched by the standalone question its model rewrites it into (README.md).
-        search_query = await _search_query(ollama_client, request, history)
+        search_query = await _search_query(ollama_client, request, history, rag_tracer)
 
         # Get chunks and sources using shared function
         chunks, sources, search_mode = await _prepare_chunks_and_sources(
-            request, search_query, opensearch_client, embeddings_service
+            request, search_query, opensearch_client, embeddings_service, rag_tracer
         )
 
         # The Conversation the question continues, or a new one, whose id the first event carries, though it exists only
