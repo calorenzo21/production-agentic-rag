@@ -29,16 +29,21 @@ class RAGTracer:
 
     def __init__(self, tracer: LangfuseTracer) -> None:
         self.tracer = tracer
+        # Not in the course, whose trace keeps the metadata it began with: the metadata of the request's trace, as sent so
+        # far (README.md).
+        self._metadata: dict[str, Any] = {}
 
     # Unlike the course's, whose every trace belongs to one hard-coded user and its session, the trace's session is the
-    # question's Conversation, so that Langfuse groups a Conversation's questions, and it has no user. A question that
-    # fails ends its trace as an error, which the course's leaves without an output. And it flushes nothing, where the
-    # course's flushes, blocking, at the end of every request: the SDK sends from its own thread (README.md).
+    # question's Conversation, so that Langfuse groups a Conversation's questions, and it has no user. Its metadata
+    # begins with the settings asked for. A question that fails ends its trace as an error, which the course's leaves
+    # without an output. And it flushes nothing, where the course's flushes, blocking, at the end of every request: the
+    # SDK sends from its own thread (README.md).
     @contextmanager
     def trace_request(self, request: AskRequest, conversation_id: UUID) -> Iterator[Any]:
         """Main request trace context manager."""
+        self._metadata = _settings(request)
         with self.tracer.trace_rag_request(
-            query=request.query, session_id=str(conversation_id), metadata=_settings(request)
+            query=request.query, session_id=str(conversation_id), metadata=self._metadata
         ) as trace:
             try:
                 yield trace
@@ -104,9 +109,12 @@ class RAGTracer:
                 self.tracer.update_span(span=span, output={"embedding_duration_ms": round(duration * 1000, 2), **output})
                 span.end()
 
+    # Unlike the course's, it adds the search_mode the Search runs with to the trace's metadata before it runs, so that a
+    # question whose Search fails, or that fails after it, keeps it (README.md).
     @contextmanager
-    def trace_search(self, trace: Any, query: str, top_k: int) -> Iterator[Any]:
+    def trace_search(self, trace: Any, query: str, top_k: int, search_mode: str) -> Iterator[Any]:
         """Search operation with timing."""
+        self._update_trace(trace, search_mode=search_mode)
         span = self.tracer.create_span(trace=trace, name="search_retrieval", input_data={"query": query, "top_k": top_k})
         try:
             yield span
@@ -131,21 +139,6 @@ class RAGTracer:
                 "arxiv_ids": papers,
             },
         )
-
-    # Not in the course, whose metadata holds neither the settings nor the search_mode (README.md).
-    def record_search_mode(self, trace: Any, request: AskRequest, search_mode: str) -> None:
-        """
-        Add the search_mode of the Search that ran to the trace's metadata, once it ran, so that a question that fails after
-        it keeps it.
-        """
-        if not trace:
-            return
-
-        try:
-            # Whole, with the settings the trace began with, as end_request sends it.
-            trace.update(metadata={**_settings(request), "search_mode": search_mode})
-        except Exception as e:
-            logger.error(f"Error updating Langfuse trace: {e}")
 
     # Unlike the course's, whose span times a second build of the prompt, made only to trace it, it wraps the building of
     # the chat's messages that the generation sends (README.md).
@@ -209,29 +202,20 @@ class RAGTracer:
             if span:
                 span.end()
 
-    # Unlike the course's, its metadata holds the settings asked for, the search_mode of the Search that ran, and whether
-    # the Answer came from the cache, so that a hit can be told apart (README.md).
-    def end_request(
-        self, trace: Any, request: AskRequest, response: AskResponse, total_duration: float, *, cache_hit: bool
-    ) -> None:
+    # Unlike the course's, it adds to the metadata the Answer's search_mode, a hit's included, and whether the Answer came
+    # from the cache, so that a hit can be told apart (README.md).
+    def end_request(self, trace: Any, response: AskResponse, total_duration: float, *, cache_hit: bool) -> None:
         """End main request trace."""
-        if not trace:
-            return
-
-        try:
-            trace.update(
-                output={
-                    "answer": response.answer,
-                    "total_duration_seconds": round(total_duration, 3),
-                    "response_length": len(response.answer),
-                },
-                # Whole, with the settings the trace began with, so that it holds them whether Langfuse merges the
-                # metadata an update sends with the trace's or replaces it.
-                metadata={**_settings(request), "search_mode": response.search_mode, "cache_hit": cache_hit},
-            )
-        except Exception as e:
-            # Unlike the course's, which fails silently, the failure is logged.
-            logger.error(f"Error ending Langfuse trace: {e}")
+        self._update_trace(
+            trace,
+            output={
+                "answer": response.answer,
+                "total_duration_seconds": round(total_duration, 3),
+                "response_length": len(response.answer),
+            },
+            search_mode=response.search_mode,
+            cache_hit=cache_hit,
+        )
 
     # Not in the course, whose failed questions leave their traces without an output (README.md).
     def end_request_with_error(self, trace: Any, message: str) -> None:
@@ -239,12 +223,21 @@ class RAGTracer:
         End main request trace as failed: with the message as its output, and an event at the error level that holds it,
         as Langfuse gives a trace no level of its own, only its observations.
         """
+        self._update_trace(trace, output={"error": message})
+        self.tracer.create_event(trace=trace, name="request_error", level="ERROR", status_message=message)
+
+    def _update_trace(self, trace: Any, *, output: Any = None, **metadata: Any) -> None:
+        """
+        Update the request's trace, if any, with its output, when given, and its metadata with these fields added. The
+        metadata is sent whole, so that the trace holds it all whether Langfuse merges the metadata an update sends with
+        the trace's or replaces it.
+        """
+        self._metadata = {**self._metadata, **metadata}
         if not trace:
             return
 
         try:
-            trace.update(output={"error": message})
-            trace.event(name="request_error", level="ERROR", status_message=message)
+            trace.update(output=output, metadata=self._metadata)
         except Exception as e:
             # Unlike the course's, which fails silently, the failure is logged.
-            logger.error(f"Error ending Langfuse trace: {e}")
+            logger.error(f"Error updating Langfuse trace: {e}")
