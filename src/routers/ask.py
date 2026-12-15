@@ -302,6 +302,7 @@ async def ask_question(
             chunks, sources, search_mode = await _prepare_chunks_and_sources(
                 request, search_query, opensearch_client, embeddings_service, rag_tracer, trace
             )
+            rag_tracer.record_search_mode(trace, request, search_mode)
 
             if chunks:
                 logger.info(f"Retrieved {len(chunks)} chunks, generating answer with {request.model}")

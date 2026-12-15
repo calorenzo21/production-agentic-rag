@@ -305,6 +305,25 @@ async def test_a_failed_question_keeps_its_status_and_message_and_ends_its_trace
     )
 
 
+async def test_a_question_that_fails_after_its_search_keeps_the_settings_and_the_search_mode_as_its_traces_metadata(
+    started_api: StartedAPI, database: BaseDatabase, jina: FakeJina, ollama: FakeOllama, tracing: FakeLangfuse
+) -> None:
+    async with started_api() as client:
+        await hold_and_index(database, paper("2411.00001", title="Attention in transformers"))
+        # So that the Search that ran, by words alone, is not the one asked for.
+        jina.keeps_failing(JinaFailure.SERVER_ERROR)
+        ollama.keeps_failing(OllamaFailure.SERVER_ERROR)
+        response = await client.post(
+            ASK, json={"query": "What is attention?", "model": "llama3.2:3b", "top_k": 5, "categories": ["cs.AI"]}
+        )
+
+    [trace] = tracing.traces
+    assert (response.status_code, trace.metadata) == (
+        503,
+        {"model": "llama3.2:3b", "top_k": 5, "use_hybrid": True, "categories": ["cs.AI"], "search_mode": "bm25"},
+    )
+
+
 @pytest.mark.parametrize("failure", list(LangfuseFailure), ids=lambda failure: failure.value)
 async def test_when_langfuse_does_not_answer_or_fails_each_question_keeps_its_answer_and_its_status(
     failure: LangfuseFailure,

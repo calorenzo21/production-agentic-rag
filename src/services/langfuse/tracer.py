@@ -132,6 +132,21 @@ class RAGTracer:
             },
         )
 
+    # Not in the course, whose metadata holds neither the settings nor the search_mode (README.md).
+    def record_search_mode(self, trace: Any, request: AskRequest, search_mode: str) -> None:
+        """
+        Add the search_mode of the Search that ran to the trace's metadata, once it ran, so that a question that fails after
+        it keeps it.
+        """
+        if not trace:
+            return
+
+        try:
+            # Whole, with the settings the trace began with, as end_request sends it.
+            trace.update(metadata={**_settings(request), "search_mode": search_mode})
+        except Exception as e:
+            logger.error(f"Error updating Langfuse trace: {e}")
+
     # Unlike the course's, whose span times a second build of the prompt, made only to trace it, it wraps the building of
     # the chat's messages that the generation sends (README.md).
     @contextmanager
