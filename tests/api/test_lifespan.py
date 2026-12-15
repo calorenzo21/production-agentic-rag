@@ -5,6 +5,7 @@ Langfuse faked.
 
 import asyncio
 
+import pytest
 from asgi_lifespan import LifespanManager
 from httpx import ASGITransport, AsyncClient
 from opensearchpy import OpenSearch
@@ -15,6 +16,7 @@ from src.main import app
 from tests.fake_jina import FakeJina
 from tests.fake_langfuse import FakeLangfuse
 from tests.fake_ollama import FakeOllama
+from tests.papers import hold_and_index, paper
 
 
 async def test_the_api_keeps_its_jina_client_open_while_it_runs_and_closes_it_when_it_stops(
@@ -60,16 +62,20 @@ async def test_the_api_keeps_its_redis_client_open_while_it_runs_and_closes_it_w
     assert not connections(redis) & the_apis_connections
 
 
+@pytest.mark.parametrize("endpoint", ["/api/v1/ask", "/api/v1/stream"], ids=["ask", "stream"])
 async def test_a_trace_still_pending_when_the_api_stops_reaches_langfuse(
-    database: BaseDatabase, opensearch: OpenSearch, redis: Redis, tracing: FakeLangfuse
+    endpoint: str, database: BaseDatabase, opensearch: OpenSearch, redis: Redis, tracing: FakeLangfuse
 ) -> None:
     # So that what the SDK sends while the question is answered, from its own thread, has not reached Langfuse by the time
     # it is, as the question takes far less than half a second.
     tracing.answers_after(seconds=0.5)
 
     async with LifespanManager(app) as manager:
+        # So that the Answer is written, and through /stream streamed, its trace ended by the stream.
+        await hold_and_index(database, paper("2411.00001", title="Attention in transformers"))
         async with AsyncClient(transport=ASGITransport(app=manager.app), base_url="http://test") as client:
-            response = await client.post("/api/v1/ask", json={"query": "What is attention?"})
+            # Once its whole response is sent, through /stream its final event.
+            response = await client.post(endpoint, json={"query": "What is attention?"})
         # The question's trace is still pending: the request flushed nothing, which would have waited for Langfuse.
         assert (response.status_code, tracing.traces) == (200, [])
 
