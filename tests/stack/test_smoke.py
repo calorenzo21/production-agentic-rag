@@ -5,6 +5,7 @@ security Deviation. README.md lists them.
 """
 
 import json
+import os
 import re
 import ssl
 import subprocess
@@ -23,13 +24,25 @@ from redis.retry import Retry
 
 REPOSITORY = Path(__file__).parents[2]
 ENV = dotenv_values(REPOSITORY / ".env")
+TEST_SETTINGS = dotenv_values(REPOSITORY / ".env.test")
 OPENSEARCH_URL = "https://localhost:9200"
 CERTIFICATE_AUTHORITY = ssl.create_default_context(cafile=REPOSITORY / "secrets/opensearch/ca.crt")
 APP_LOGIN = ("rag_app", ENV["OPENSEARCH_APP_PASSWORD"])
 
 
 def compose(*arguments: str, check: bool = True) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(["docker", "compose", *arguments], cwd=REPOSITORY, check=check, capture_output=True, text=True)
+    # pytest loads .env.test into the environment, where it takes precedence over .env for Compose too, so Redis's
+    # password and Langfuse's keys, which it empties, would fail compose.yml's check that they are set. Compose runs
+    # without every setting .env.test lists, even one the shell sets, so that it reads them from the stack's .env.
+    without_test_settings = {name: value for name, value in os.environ.items() if name not in TEST_SETTINGS}
+    return subprocess.run(
+        ["docker", "compose", *arguments],
+        cwd=REPOSITORY,
+        env=without_test_settings,
+        check=check,
+        capture_output=True,
+        text=True,
+    )
 
 
 def services() -> dict[str, dict]:
