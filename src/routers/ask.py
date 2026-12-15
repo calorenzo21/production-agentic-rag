@@ -62,8 +62,8 @@ async def _prepare_chunks_and_sources(
     # Retrieve top-k chunks
     logger.info(f"Retrieving top {request.top_k} chunks for query: '{search_query}'")
 
-    # Search with tracing
-    with rag_tracer.trace_search(trace, search_query, request.top_k) as search_span:
+    # Search with tracing, and the search_mode it runs with in the trace's metadata (README.md).
+    with rag_tracer.trace_search(trace, search_query, request.top_k, search_mode) as search_span:
         # Unlike the course's, in a worker thread, so that while the Search waits for OpenSearch, the worker's other
         # requests do not wait with it (README.md). Like the course's, it returns every Chunk that matches, several of a
         # Paper too.
@@ -286,7 +286,7 @@ async def ask_question(
                 with rag_tracer.trace_save(trace, conversation_id):
                     response = await _answer_from_cache(database, request, conversation_id, cached_response)
                 # Marked as a hit, with its Answer, where the course's leaves the trace without an output (README.md).
-                rag_tracer.end_request(trace, request, response, time.time() - start_time, cache_hit=True)
+                rag_tracer.end_request(trace, response, time.time() - start_time, cache_hit=True)
                 return response
 
             # Unlike the course's, which answers each question on its own, the question belongs to a Conversation, whose
@@ -302,7 +302,6 @@ async def ask_question(
             chunks, sources, search_mode = await _prepare_chunks_and_sources(
                 request, search_query, opensearch_client, embeddings_service, rag_tracer, trace
             )
-            rag_tracer.record_search_mode(trace, request, search_mode)
 
             if chunks:
                 logger.info(f"Retrieved {len(chunks)} chunks, generating answer with {request.model}")
@@ -350,7 +349,7 @@ async def ask_question(
             # Store response in exact match cache, once saved (README.md).
             await _write_cache(cache_client, request, response, may_cache=may_cache)
 
-            rag_tracer.end_request(trace, request, response, time.time() - start_time, cache_hit=False)
+            rag_tracer.end_request(trace, response, time.time() - start_time, cache_hit=False)
             logger.info(f"Successfully generated answer for query: '{request.query}'")
             return response
 

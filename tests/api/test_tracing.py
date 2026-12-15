@@ -363,3 +363,18 @@ async def test_a_question_keeps_its_503_when_opensearch_does_not_answer_and_ends
     [trace] = tracing.traces
     errors = [(observation.level, observation.status_message) for observation in trace.observations if observation.level]
     assert (response.status_code, errors) == (503, [("ERROR", "503: Search service is currently unavailable")])
+
+
+async def test_a_question_whose_search_fails_keeps_the_search_mode_it_was_run_with_as_its_traces_metadata(
+    opensearch_down: None, started_api: StartedAPI, tracing: FakeLangfuse
+) -> None:
+    async with started_api() as client:
+        response = await client.post(
+            ASK, json={"query": "What is attention?", "model": "llama3.2:3b", "top_k": 5, "categories": ["cs.AI"]}
+        )
+
+    [trace] = tracing.traces
+    assert (response.status_code, trace.metadata) == (
+        503,
+        {"model": "llama3.2:3b", "top_k": 5, "use_hybrid": True, "categories": ["cs.AI"], "search_mode": "hybrid"},
+    )

@@ -156,6 +156,26 @@ class LangfuseTracer:
             logger.error(f"Error creating generation {name}: {e}")
             return None
 
+    # Not in the course, which records no event: a failed question's, at the error level (README.md).
+    def create_event(self, trace: Any, name: str, level: str, status_message: str) -> Any:
+        """
+        Create an event within a trace.
+
+        :param trace: Parent trace object
+        :param name: Name of the event
+        :param level: Log level (DEBUG, INFO, WARNING, ERROR)
+        :param status_message: Status message
+        :returns: Event object if successful, None otherwise
+        """
+        if not trace or not self.client:
+            return None
+
+        try:
+            return self.client.event(trace_id=trace.trace_id, name=name, level=level, status_message=status_message)
+        except Exception as e:
+            logger.error(f"Error creating event {name}: {e}")
+            return None
+
     # The course's helpers that score a trace and end a span are left out, as nothing calls them (README.md).
 
     def update_span(
