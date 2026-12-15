@@ -222,22 +222,30 @@ def stream(question: dict[str, str]) -> list[dict]:
     return [json.loads(event.removeprefix("data: ")) for event in response.text.split("\n\n") if event]
 
 
-def test_a_follow_up_in_the_real_questions_conversation_gets_an_answer_and_a_search_query_of_its_own(
-    real_answer: dict, conversations_started: set[str]
-) -> None:
-    question = "What are their limitations?"
+FOLLOW_UP = "What are their limitations?"
 
-    # Through /stream, the interface's endpoint, so that each endpoint answers a real question against the native
-    # Ollama, as the real question goes through /ask.
-    sent = stream({"query": question, "conversation_id": real_answer["conversation_id"]})
 
-    first, last = sent[0], sent[-1]
+@pytest.fixture(scope="module")
+def streamed_follow_up(real_answer: dict, conversations_started: set[str]) -> list[dict]:
+    """
+    The events of a follow-up in the real question's Conversation, through /stream, the interface's endpoint, so that
+    each endpoint answers a real question against the native Ollama, as the real question goes through /ask.
+    """
+    sent = stream({"query": FOLLOW_UP, "conversation_id": real_answer["conversation_id"]})
+
     # Deleted too, should the follow-up have started a Conversation of its own.
-    conversations_started.add(first["conversation_id"])
+    conversations_started.add(sent[0]["conversation_id"])
+    return sent
+
+
+def test_a_follow_up_in_the_real_questions_conversation_gets_an_answer_and_a_search_query_of_its_own(
+    real_answer: dict, streamed_follow_up: list[dict]
+) -> None:
+    first, last = streamed_follow_up[0], streamed_follow_up[-1]
     assert first["conversation_id"] == real_answer["conversation_id"]
     assert (last.get("done"), bool(last.get("answer"))) == (True, True), last
     # The standalone question the model rewrote it into, as its words name nothing to search for.
-    assert first["search_query"] not in {question, real_answer["search_query"]}, first
+    assert first["search_query"] not in {FOLLOW_UP, real_answer["search_query"]}, first
 
 
 @pytest.fixture(scope="module")
@@ -282,18 +290,24 @@ def traced_question(answer: dict) -> dict | None:
     return None
 
 
+def traced_questions(*answers: dict) -> list[dict]:
+    """The traces of the questions that got the Answers, as traced_question reads them, once Langfuse holds them all."""
+    # The API's SDK sends them within a second, and Langfuse's worker writes them within seconds more.
+    for _ in range(30):
+        traces = [traced_question(answer) for answer in answers]
+        if all(traces):
+            return [trace for trace in traces if trace]
+        time.sleep(2)
+
+    missing = [answer["conversation_id"] for answer, trace in zip(answers, traces, strict=True) if not trace]
+    raise AssertionError(f"No trace of the questions in Conversations {missing}")
+
+
 def test_the_real_question_and_its_hit_are_traced_in_langfuse_each_in_its_conversations_session(
     real_answer: dict, answer_again: dict
 ) -> None:
-    # The API's SDK sends them within a second, and Langfuse's worker writes them within seconds more.
-    for _ in range(30):
-        written, hit = traced_question(real_answer), traced_question(answer_again)
-        if written and hit:
-            break
-        time.sleep(2)
+    written, hit = traced_questions(real_answer, answer_again)
 
-    assert written, f"No trace of the question in Conversation {real_answer['conversation_id']}"
-    assert hit, f"No trace of the question in Conversation {answer_again['conversation_id']}"
     assert (written["sessionId"], written["userId"], written["metadata"]["cache_hit"]) == (
         real_answer["conversation_id"],
         None,
@@ -310,15 +324,26 @@ def test_the_real_question_and_its_hit_are_traced_in_langfuse_each_in_its_conver
     assert generation["usageDetails"]["output"] > 0, generation
 
 
-def test_the_real_question_asked_again_through_stream_gets_its_answer_from_the_cache_in_one_piece(
-    real_answer: dict, conversations_started: set[str]
-) -> None:
+@pytest.fixture(scope="module")
+def streamed_again(real_answer: dict, conversations_started: set[str]) -> list[dict]:
+    """
+    The events of the real question when it is asked again, through /stream. Its Conversation is deleted once the checks
+    are done.
+    """
     # Cached only when searched by words and meaning, as asked, so Jina embedded the question.
     assert real_answer["search_mode"] == "hybrid", real_answer
 
-    first, *pieces, last = stream({"query": real_answer["query"]})
+    sent = stream({"query": real_answer["query"]})
 
-    conversations_started.add(first["conversation_id"])
+    conversations_started.add(sent[0]["conversation_id"])
+    return sent
+
+
+def test_the_real_question_asked_again_through_stream_gets_its_answer_from_the_cache_in_one_piece(
+    real_answer: dict, streamed_again: list[dict]
+) -> None:
+    first, *pieces, last = streamed_again
+
     assert first["conversation_id"] != real_answer["conversation_id"]
     assert {**first, "conversation_id": None} == {
         "sources": real_answer["sources"],
@@ -329,6 +354,26 @@ def test_the_real_question_asked_again_through_stream_gets_its_answer_from_the_c
     }
     # Whole, in one piece, where the native Ollama streams an Answer in many.
     assert (pieces, last) == ([{"chunk": real_answer["answer"]}], {"answer": real_answer["answer"], "done": True})
+
+
+def test_the_real_follow_up_and_hit_through_stream_are_traced_in_langfuse_each_in_its_conversations_session(
+    real_answer: dict, streamed_follow_up: list[dict], streamed_again: list[dict]
+) -> None:
+    follow_up, hit = traced_questions(
+        {"conversation_id": real_answer["conversation_id"], "query": FOLLOW_UP},
+        {"conversation_id": streamed_again[0]["conversation_id"], "query": real_answer["query"]},
+    )
+
+    assert (follow_up["metadata"]["cache_hit"], hit["metadata"]["cache_hit"], hit["output"]["answer"]) == (
+        False,
+        True,
+        real_answer["answer"],
+    )
+    # With the text streamed, and the tokens the native Ollama counted, which the last piece of its stream carries.
+    [generation] = [observation for observation in follow_up["observations"] if observation["name"] == "llm_generation"]
+    assert generation["output"] == streamed_follow_up[-1]["answer"], generation
+    assert generation["usageDetails"]["input"] > 0, generation
+    assert generation["usageDetails"]["output"] > 0, generation
 
 
 def test_the_api_names_ollama_model_as_the_default_among_the_models_native_ollama_has_that_can_write_an_answer() -> None:
