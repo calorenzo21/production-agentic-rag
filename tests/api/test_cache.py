@@ -1,7 +1,8 @@
 """
-A Conversation's first question answered from the cache through /ask and /stream, against a real PostgreSQL, OpenSearch
-and Redis, all disposable, with Jina AI and Ollama faked at their HTTP edges. The Papers whose Chunks an Answer is
-written from are stored as the Ingestion stores them, then indexed with the indexing module, as the DAG indexes them.
+A Conversation's first question answered from the cache through /ask and /stream, and written anew once its Conversation
+is deleted, against a real PostgreSQL, OpenSearch and Redis, all disposable, with Jina AI and Ollama faked at their HTTP
+edges. The Papers whose Chunks an Answer is written from are stored as the Ingestion stores them, then indexed with the
+indexing module, as the DAG indexes them.
 """
 
 import asyncio
@@ -406,3 +407,79 @@ async def test_with_redis_hanging_a_first_question_streamed_twice_is_streamed_tw
         (200, {"answer": AN_ANSWER, "done": True})
     ]
     assert len(ollama.chat_requests) == 2
+
+
+async def test_a_first_question_asked_again_once_its_conversation_is_deleted_gets_an_answer_written_anew(
+    client: AsyncClient, database: BaseDatabase, ollama: FakeOllama
+) -> None:
+    await hold_and_index(database, paper("2411.00001", title="Attention in transformers"))
+    # None the default, so that the entry removed is the one these settings wrote.
+    settings = {"model": "llama3.2:3b", "top_k": 5, "use_hybrid": False, "categories": ["cs.AI"]}
+    deleted = (await client.post(ASK, json={"query": QUESTION, **settings})).json()
+    await client.delete(f"{CONVERSATIONS}/{deleted['conversation_id']}")
+    ollama.writes("Another Answer.")
+
+    response = await client.post(ASK, json={"query": QUESTION, **settings})
+
+    assert (response.json()["answer"], len(ollama.chat_requests)) == ("Another Answer.", 2)
+
+
+async def test_a_first_question_asked_again_once_the_conversation_a_hit_started_is_deleted_gets_an_answer_written_anew(
+    client: AsyncClient, database: BaseDatabase, ollama: FakeOllama
+) -> None:
+    await hold_and_index(database, paper("2411.00001", title="Attention in transformers"))
+    await client.post(ASK, json={"query": QUESTION})
+    from_the_cache = (await client.post(ASK, json={"query": QUESTION})).json()
+    await client.delete(f"{CONVERSATIONS}/{from_the_cache['conversation_id']}")
+    ollama.writes("Another Answer.")
+
+    response = await client.post(ASK, json={"query": QUESTION})
+
+    assert (response.json()["answer"], len(ollama.chat_requests)) == ("Another Answer.", 2)
+
+
+@pytest.mark.parametrize(
+    "kept",
+    [{"query": "What are transformers?"}, {"query": QUESTION, "top_k": 5}],
+    ids=["another question", "the same question with another setting"],
+)
+async def test_deleting_a_conversation_leaves_the_answers_of_other_questions_or_settings_in_the_cache(
+    kept: dict[str, Any], client: AsyncClient, database: BaseDatabase, ollama: FakeOllama
+) -> None:
+    await hold_and_index(database, paper("2411.00001", title="Attention in transformers"))
+    deleted = (await client.post(ASK, json={"query": QUESTION})).json()
+    await client.post(ASK, json=kept)
+    await client.delete(f"{CONVERSATIONS}/{deleted['conversation_id']}")
+    ollama.writes("Another Answer.")
+
+    response = await client.post(ASK, json=kept)
+
+    assert (response.json()["answer"], len(ollama.chat_requests)) == (AN_ANSWER, 2)
+
+
+async def test_with_redis_down_deleting_a_conversation_answers_204_within_about_a_second_and_the_conversation_is_gone(
+    redis_down: None, client: AsyncClient
+) -> None:
+    deleted = (await client.post(ASK, json={"query": QUESTION})).json()
+    conversation = f"{CONVERSATIONS}/{deleted['conversation_id']}"
+
+    async with asyncio.timeout(1.5):
+        response = await client.delete(conversation)
+
+    assert (response.status_code, (await client.get(conversation)).status_code) == (204, 404)
+
+
+async def test_with_redis_hanging_deleting_a_conversation_answers_204_within_about_a_second_and_the_conversation_is_gone(
+    hanging_redis: HangingServer, client: AsyncClient
+) -> None:
+    deleted = (await client.post(ASK, json={"query": QUESTION})).json()
+    conversation = f"{CONVERSATIONS}/{deleted['conversation_id']}"
+
+    async with hanging_redis.hanging() as asked:
+        # Half a second more than the API waits on Redis.
+        async with asyncio.timeout(1.5):
+            response = await client.delete(conversation)
+
+    # Redis was asked, and never answered.
+    assert asked.is_set()
+    assert (response.status_code, (await client.get(conversation)).status_code) == (204, 404)
