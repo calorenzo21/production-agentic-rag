@@ -22,7 +22,7 @@ from langgraph.runtime import Runtime
 from langgraph.types import Command
 from pydantic import BaseModel
 from src.exceptions import OllamaOutputUnusable
-from src.schemas.api.ask import AskRequest, GradeStep, RephraseStep, ScopeStep, SearchStep, Source
+from src.schemas.api.ask import AskRequest, GradeStep, ReasoningStep, RephraseStep, ScopeStep, SearchStep, Source
 from src.services.agents.config import GUARDRAIL_THRESHOLD, MAX_RETRIEVAL_ATTEMPTS
 from src.services.agents.models import GradeDocuments, GuardrailScoring, QueryRewriteOutput
 from src.services.agents.prompts import (
@@ -41,8 +41,6 @@ logger = logging.getLogger(__name__)
 
 # The reasoning of the judgement of a Search that found no Chunk, which no model is asked for, as in the course.
 NO_CHUNK_FOUND = "The Search found no Chunks."
-
-Step = ScopeStep | SearchStep | GradeStep | RephraseStep
 
 
 @dataclass(frozen=True)
@@ -77,7 +75,7 @@ class AgentAnswer:
     sources: list[Source]
     chunks_used: int
     search_mode: str | None
-    reasoning_steps: list[Step]
+    reasoning_steps: list[ReasoningStep]
     retrieval_attempts: int
 
 
@@ -106,7 +104,7 @@ class AgentState(TypedDict):
     retrieval_attempts: int
     in_scope: bool
     relevant: bool
-    steps: Annotated[list[Step], operator.add]
+    steps: Annotated[list[ReasoningStep], operator.add]
     reply: _Reply | None
 
 

@@ -11,11 +11,10 @@ from dataclasses import dataclass
 from typing import Any
 from uuid import UUID
 
-from pydantic import BaseModel
 from src.db.interfaces.base import BaseDatabase
 from src.models.conversation import Answer
 from src.repositories.conversation import ConversationRepository
-from src.schemas.api.ask import AskRequest, Source
+from src.schemas.api.ask import AskRequest, ReasoningStep, Source
 from src.services.opensearch.client import OpenSearchClient
 
 logger = logging.getLogger(__name__)
@@ -145,7 +144,7 @@ async def save_answer(
     sources: list[Source],
     search_mode: str | None,
     search_query: str,
-    reasoning_steps: Sequence[BaseModel] | None = None,
+    reasoning_steps: Sequence[ReasoningStep] | None = None,
 ) -> None:
     """
     Save the Answer to the question, with what it was written with, in the Conversation the question continues, or, when
