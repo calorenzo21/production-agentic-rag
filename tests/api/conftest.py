@@ -54,16 +54,21 @@ def api_reaching_the_fake_ollama(ollama: FakeOllama, monkeypatch: pytest.MonkeyP
 
 
 @pytest.fixture
-def langfuse() -> FakeLangfuse:
-    """Langfuse, faked at its HTTP edge, which the API's tracer reaches through the fake's transport."""
-    return FakeLangfuse()
+def langfuse() -> Iterator[FakeLangfuse]:
+    """
+    Langfuse, faked at its edges: its OTLP endpoint on a local socket, which the SDK sends spans to, and its public API,
+    which the API's tracer reaches through the fake's transport. It stops listening after the test.
+    """
+    fake = FakeLangfuse()
+    yield fake
+    fake.stop()
 
 
 @pytest.fixture(autouse=True)
 def api_reaching_the_fake_langfuse(langfuse: FakeLangfuse, monkeypatch: pytest.MonkeyPatch) -> None:
     """
-    The API builds its tracer at startup with the factory, which takes the transport the SDK reaches Langfuse through. In
-    every API test, it passes the fake Langfuse's, so that no API test reaches a real Langfuse.
+    The API builds its tracer at startup with the factory, which takes the transport the SDK reaches Langfuse's public API
+    through. In every API test, it passes the fake Langfuse's, so that no API test reaches a real Langfuse.
     """
     monkeypatch.setattr(main, "make_langfuse_tracer", partial(make_langfuse_tracer, transport=langfuse.transport))
 
@@ -71,11 +76,12 @@ def api_reaching_the_fake_langfuse(langfuse: FakeLangfuse, monkeypatch: pytest.M
 @pytest.fixture
 def tracing(langfuse: FakeLangfuse, monkeypatch: pytest.MonkeyPatch) -> Iterator[FakeLangfuse]:
     """
-    Tracing on, with the keys of the fake Langfuse's project. .env.test leaves it off, as the SDK takes about two seconds
-    to shut down, which every test would wait for when the API stops. The API reads the settings once per process, so
-    they are read again at its next startup, and again after the test.
+    Tracing on, with the keys of the fake Langfuse's project, at its address, where its OTLP endpoint listens. .env.test
+    leaves it off, so that only the tests that turn it on start the SDK's threads. The API reads the settings once per
+    process, so they are read again at its next startup, and again after the test.
     """
     monkeypatch.setenv("LANGFUSE__ENABLED", "true")
+    monkeypatch.setenv("LANGFUSE__HOST", langfuse.url)
     monkeypatch.setenv("LANGFUSE__PUBLIC_KEY", langfuse.public_key)
     monkeypatch.setenv("LANGFUSE__SECRET_KEY", langfuse.secret_key)
     get_settings.cache_clear()
