@@ -14,4 +14,4 @@ Like every service in this repository, Langfuse publishes on loopback only, its 
 
 Week 6 brings Week 7's Langfuse services a Week early, six containers beside OpenSearch and Airflow, and Langfuse sizes its stack at 4 cores and 16 GiB on its own. The ClickHouse that the course's Week 6 adds and leaves unused is used. Traces hold each question with the Chunks of its prompt, and outlive the Conversation they belong to.
 
-Langfuse v3 gets security patches until 31 January 2027, so Week 7 decides again: its course code moves to the SDK v3, which a v3 server supports, while a v4 server accepts it only as deprecated, with traces delayed by up to 15 minutes.
+Langfuse v3 gets security patches until 31 January 2027, so Week 7 replaces it with the v4 server, and the SDK v2 with the SDK v5 (ADR 0009).
