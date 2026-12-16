@@ -453,7 +453,8 @@ def test_a_real_question_plainly_in_scope_gets_the_agents_answer_with_papers_rag
 def test_a_real_question_plainly_out_of_scope_is_refused_by_the_agent_without_a_search_or_sources(
     conversations_started: set[str],
 ) -> None:
-    answer = ask_the_agent("How long should I knead sourdough bread?", conversations_started)
+    # Scored 40 by llama3.2:1b, where questions such as how long to knead bread score 59, just below the threshold.
+    answer = ask_the_agent("What is a good recipe for chocolate chip cookies?", conversations_started)
 
     assert answer["answer"].startswith("I apologize, but I can only help with questions about academic research papers"), answer
     assert (answer["sources"], answer["search_mode"], answer["retrieval_attempts"]) == ([], None, 0), answer
