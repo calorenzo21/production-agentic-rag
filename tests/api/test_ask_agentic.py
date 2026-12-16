@@ -503,6 +503,23 @@ async def test_the_agent_neither_reads_the_cache_nor_writes_it(
     assert (response.json()["answer"], redis.keys()) == ("Written by the agent [arXiv:2411.00001].", cached)
 
 
+async def test_deleting_a_conversation_the_agent_started_leaves_the_answer_ask_cached_for_the_same_question(
+    client: AsyncClient, database: BaseDatabase, ollama: FakeOllama
+) -> None:
+    await hold_two_papers(database)
+    ollama.writes("Cached [arXiv:2411.00001].")
+    await client.post(ASK, json={"query": "attention"})
+    ollama.writes_next(IN_SCOPE, SUITABLE)
+    ollama.writes("Written by the agent [arXiv:2411.00001].")
+    agents = (await client.post(ASK_AGENTIC, json={"query": "attention"})).json()
+    await client.delete(f"{CONVERSATIONS}/{agents['conversation_id']}")
+
+    response = await client.post(ASK, json={"query": "attention"})
+
+    # From the cache, as the agent's Answer, which was never cached, was the one deleted.
+    assert response.json()["answer"] == "Cached [arXiv:2411.00001].", response.json()
+
+
 async def test_opening_a_conversation_tells_which_answers_the_agent_wrote_with_its_steps(
     client: AsyncClient, database: BaseDatabase, ollama: FakeOllama
 ) -> None:
