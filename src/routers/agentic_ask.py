@@ -26,7 +26,8 @@ async def ask_agentic(request: AskRequest, agentic_rag: AgenticRAGDep, database:
     # Unlike the course's, which answers 500 with the exception's text, whatever the failure, it fails as /ask does, and
     # saves nothing (README.md).
     try:
-        answer = await agentic_rag.ask(request)
+        run = await agentic_rag.ask(request)
+        answer = run.answer
         # Once complete, a refusal too, as it is what the researcher sees.
         await save_answer(
             database,
@@ -36,7 +37,7 @@ async def ask_agentic(request: AskRequest, agentic_rag: AgenticRAGDep, database:
             sources=answer.sources,
             search_mode=answer.search_mode,
             search_query=request.query,
-            reasoning_steps=answer.reasoning_steps,
+            reasoning_steps=run.reasoning_steps,
         )
     except Exception as e:
         raise http_exception_for(e, "ask-agentic") from e
@@ -49,8 +50,8 @@ async def ask_agentic(request: AskRequest, agentic_rag: AgenticRAGDep, database:
         search_mode=answer.search_mode,
         search_query=request.query,
         conversation_id=conversation_id,
-        reasoning_steps=answer.reasoning_steps,
-        retrieval_attempts=answer.retrieval_attempts,
+        reasoning_steps=run.reasoning_steps,
+        retrieval_attempts=run.retrieval_attempts,
         # The agent is not traced yet.
         trace_id=None,
     )
