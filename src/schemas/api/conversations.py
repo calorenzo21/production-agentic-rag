@@ -2,7 +2,7 @@ from datetime import datetime
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
-from src.schemas.api.ask import Source
+from src.schemas.api.ask import ReasoningStep, Source
 
 
 # Not in the course, which answers each question on its own (README.md).
@@ -42,8 +42,19 @@ class SavedAnswer(BaseModel):
     top_k: int = Field(..., description="How many of the best-matching Chunks it asked for")
     use_hybrid: bool = Field(..., description="Whether it asked for a Search by words and meaning")
     categories: list[str] | None = Field(..., description="The Categories its Search was filtered by")
-    search_mode: str = Field(..., description="How its Search matched: bm25, by words alone, or hybrid, by words and meaning")
+    search_mode: str | None = Field(
+        ...,
+        description=(
+            "How its Search matched: bm25, by words alone, or hybrid, by words and meaning, or null when no Search ran, as "
+            "for the agent's refusal of an Out-of-scope question"
+        ),
+    )
     saved_at: datetime = Field(..., description="When it was saved")
+    # Not in the course, which answers each question on its own (README.md).
+    agentic: bool = Field(..., description="Whether the agent wrote it, through /ask-agentic")
+    reasoning_steps: list[ReasoningStep] | None = Field(
+        ..., description="The steps the agent took, as /ask-agentic returned them, or null when the agent did not write it"
+    )
 
     model_config = ConfigDict(from_attributes=True)
 

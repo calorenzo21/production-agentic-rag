@@ -414,6 +414,53 @@ def test_the_api_names_ollama_model_as_the_default_among_the_models_native_ollam
     assert model in models["models"], models
 
 
+def ask_the_agent(question: str, conversations_started: set[str]) -> dict:
+    """
+    The agent's Answer to a real question, through /ask-agentic, from the native Ollama with OLLAMA_MODEL, as long as its
+    five generations at most may wait for Ollama, OLLAMA_TIMEOUT each by default. Its Conversation is deleted once the
+    checks are done.
+    """
+    response = httpx.post("http://localhost:8000/api/v1/ask-agentic", json={"query": question}, timeout=5 * 300)
+
+    assert response.status_code == 200, response.text
+    answer: dict = response.json()
+    conversations_started.add(answer["conversation_id"])
+    return answer
+
+
+def test_a_real_question_plainly_in_scope_gets_the_agents_answer_with_papers_rag_db_holds_as_sources_saved_with_its_steps(
+    conversations_started: set[str],
+) -> None:
+    # About the Paper rag_db has held longest, which later Ingestions leave as it is, as the model judges the Chunks a
+    # question as broad as /ask's finds unsuitable, and the Answer then hangs on the Rephrased question it writes.
+    oldest = superuser_sql("rag_db", "SELECT arxiv_id || '|' || title FROM papers ORDER BY published_date, arxiv_id LIMIT 1")
+    arxiv_id, title = oldest.split("|", 1)
+
+    answer = ask_the_agent(f"What does the paper '{title}' propose?", conversations_started)
+
+    assert answer["answer"], answer
+    # Each Source with the PDF link of the Version rag_db holds, the Paper asked about among them.
+    held = set(superuser_sql("rag_db", "SELECT arxiv_id, pdf_url FROM papers").splitlines())
+    sources = {f"{source['arxiv_id']}|{source['pdf_url']}" for source in answer["sources"]}
+    assert arxiv_id in {source["arxiv_id"] for source in answer["sources"]}, answer
+    assert sources <= held
+    assert answer["reasoning_steps"][0]["in_scope"] is True, answer
+    # Saved, with whether the agent wrote it and its steps, which the migration added to the real PostgreSQL.
+    [saved] = httpx.get(f"{CONVERSATIONS}/{answer['conversation_id']}", timeout=10).json()["answers"]
+    assert (saved["agentic"], saved["reasoning_steps"]) == (True, answer["reasoning_steps"])
+
+
+def test_a_real_question_plainly_out_of_scope_is_refused_by_the_agent_without_a_search_or_sources(
+    conversations_started: set[str],
+) -> None:
+    # Scored 40 by llama3.2:1b, where questions such as how long to knead bread score 59, just below the threshold.
+    answer = ask_the_agent("What is a good recipe for chocolate chip cookies?", conversations_started)
+
+    assert answer["answer"].startswith("I apologize, but I can only help with questions about academic research papers"), answer
+    assert (answer["sources"], answer["search_mode"], answer["retrieval_attempts"]) == ([], None, 0), answer
+    assert [step["step"] for step in answer["reasoning_steps"]] == ["scope"], answer
+
+
 def test_the_api_lists_the_papers_rag_db_holds() -> None:
     response = httpx.get("http://localhost:8000/api/v1/papers/", params={"limit": 100}, timeout=10)
 

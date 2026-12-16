@@ -126,6 +126,9 @@ async def test_opening_a_conversation_returns_every_answer_in_order_with_everyth
             "categories": ["cs.AI"],
             "search_mode": "bm25",
             "saved_at": first["saved_at"],
+            # Written without the agent, so without its steps.
+            "agentic": False,
+            "reasoning_steps": None,
         },
         {
             "question": "What does it cost?",
@@ -138,6 +141,8 @@ async def test_opening_a_conversation_returns_every_answer_in_order_with_everyth
             "categories": None,
             "search_mode": "hybrid",
             "saved_at": follow_up["saved_at"],
+            "agentic": False,
+            "reasoning_steps": None,
         },
     )
     # It began with its first Answer.

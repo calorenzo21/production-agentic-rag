@@ -1,3 +1,4 @@
+from typing import Annotated, Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -83,6 +84,83 @@ class AskResponse(BaseModel):
                 "search_mode": "hybrid",
                 "search_query": "What are transformers in machine learning?",
                 "conversation_id": "0c7f3e2a-5b1d-4f8e-9a6c-2d4b8e1f7a90",
+            }
+        }
+    )
+
+
+# Not in the course, whose reasoning_steps are strings that lose each step's details, and always end with "Generated
+# answer from context", even for a refusal (README.md). The same steps are saved with the agent's Answer.
+class ScopeStep(BaseModel):
+    """The scope judgement: the question's score, from 0 to 100, and whether it is in scope, at 60 or more."""
+
+    step: Literal["scope"] = "scope"
+    score: int
+    in_scope: bool
+
+
+class SearchStep(BaseModel):
+    """A Search the agent ran: which of its Searches it was, from 1, what it searched for, and how many Chunks it found."""
+
+    step: Literal["search"] = "search"
+    attempt: int
+    query: str
+    chunks: int
+
+
+class GradeStep(BaseModel):
+    """The judgement of the Chunks a Search found, all together: whether they suit the question, and why."""
+
+    step: Literal["grade"] = "grade"
+    relevant: bool
+    reasoning: str
+
+
+class RephraseStep(BaseModel):
+    """The Rephrased question the agent searches next, as the Chunks it found did not suit the question."""
+
+    step: Literal["rephrase"] = "rephrase"
+    question: str
+
+
+ReasoningStep = Annotated[ScopeStep | SearchStep | GradeStep | RephraseStep, Field(discriminator="step")]
+
+
+class AgenticAskResponse(AskResponse):
+    """Response model for a question the agent answered: /ask's, with the steps the agent took."""
+
+    # Unlike /ask's, null when no Search ran, as for an Out-of-scope question. The course's echoes use_hybrid (README.md).
+    search_mode: str | None = Field(  # type: ignore[assignment]
+        ..., description="The Search the Answer was written from, or the last that ran: bm25 or hybrid, or null when none ran"
+    )
+    reasoning_steps: list[ReasoningStep] = Field(..., description="The steps the agent took, in order")
+    retrieval_attempts: int = Field(..., description="How many Searches the agent ran, at most 2")
+    # Null until the agent is traced.
+    trace_id: str | None = Field(None, description="The id of the question's trace in Langfuse, null when it is not traced")
+
+    model_config = ConfigDict(
+        json_schema_extra={
+            "example": {
+                "query": "What are transformers in machine learning?",
+                "answer": "Transformers are a neural network architecture...",
+                "sources": [
+                    {
+                        "arxiv_id": "1706.03762",
+                        "title": "Attention Is All You Need",
+                        "pdf_url": "https://arxiv.org/pdf/1706.03762v7",
+                    },
+                ],
+                "chunks_used": 3,
+                "search_mode": "hybrid",
+                "search_query": "What are transformers in machine learning?",
+                "conversation_id": "0c7f3e2a-5b1d-4f8e-9a6c-2d4b8e1f7a90",
+                "reasoning_steps": [
+                    {"step": "scope", "score": 92, "in_scope": True},
+                    {"step": "search", "attempt": 1, "query": "What are transformers in machine learning?", "chunks": 3},
+                    {"step": "grade", "relevant": True, "reasoning": "The Chunks describe the transformer architecture."},
+                ],
+                "retrieval_attempts": 1,
+                "trace_id": None,
             }
         }
     )

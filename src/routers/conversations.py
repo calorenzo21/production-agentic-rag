@@ -62,9 +62,11 @@ async def delete_conversation(conversation_id: UUID, database: DatabaseDep, cach
     """
     Delete the Conversation and its Answers, so that it can no longer be opened, deleted or continued, and its first
     Answer from the cache, so that its first question asked again with the same settings gets an Answer written anew.
+    The agent's first Answer was never cached, so deleting it leaves the cache as it was, an Answer /ask cached for the
+    same question and settings included.
     """
 
-    def delete() -> AskRequest:
+    def delete() -> AskRequest | None:
         with database.get_session() as session:
             repository = ConversationRepository(session)
             first_answer = repository.get(conversation_id).answers[0]
@@ -79,7 +81,7 @@ async def delete_conversation(conversation_id: UUID, database: DatabaseDep, cach
                 conversation_id=None,
             )
             repository.delete(conversation_id)
-            return first_question
+            return None if first_answer.agentic else first_question
 
     # In a worker thread, as the list reaches PostgreSQL.
     try:
@@ -89,4 +91,5 @@ async def delete_conversation(conversation_id: UUID, database: DatabaseDep, cach
 
     # Once the Conversation is deleted, so that one that does not exist removes nothing. A removal that fails is skipped,
     # and the deletion still succeeds (ADR 0006, README.md).
-    await cache_client.remove_response(first_question)
+    if first_question is not None:
+        await cache_client.remove_response(first_question)

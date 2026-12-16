@@ -12,9 +12,8 @@ from fastapi.responses import StreamingResponse
 from src.db.interfaces.base import BaseDatabase
 from src.dependencies import CacheDep, DatabaseDep, EmbeddingsDep, LangfuseDep, OllamaDep, OpenSearchDep, SettingsDep
 from src.exceptions import CacheUnavailable, ConversationNotFound, OllamaException, OllamaModelNotFound, OpenSearchException
-from src.models.conversation import Answer
-from src.repositories.conversation import ConversationRepository
 from src.schemas.api.ask import AskRequest, AskResponse, Source
+from src.services.answering import embed_for_search, find_chunks, read_history, save_answer
 from src.services.cache.client import CacheClient, CachedResponse
 from src.services.embeddings.jina_client import JinaEmbeddingsClient
 from src.services.langfuse.tracer import RAGTracer
@@ -49,92 +48,26 @@ async def _prepare_chunks_and_sources(
     the question as written (README.md). The embedding and the Search are traced as the course's are, in the question's
     trace.
     """
-    # Generate query embedding for hybrid search if enabled
-    query_embedding = None
-    search_mode = "bm25"
 
-    if request.use_hybrid:
-        try:
-            with rag_tracer.trace_embedding(trace, search_query):
-                query_embedding = await embeddings_service.embed_query(search_query)
-            search_mode = "hybrid"
-            logger.info("Generated query embedding for hybrid search")
-        except Exception as e:
-            logger.warning(f"Failed to generate embeddings, falling back to BM25: {e}")
-            query_embedding = None
-            search_mode = "bm25"
+    async def embed(query: str) -> list[float]:
+        with rag_tracer.trace_embedding(trace, query):
+            return await embeddings_service.embed_query(query)
+
+    query_embedding, search_mode = await embed_for_search(embed, search_query, request.use_hybrid)
 
     # Retrieve top-k chunks
     logger.info(f"Retrieving top {request.top_k} chunks for query: '{search_query}'")
 
     # Search with tracing, and the search_mode it runs with in the trace's metadata (README.md).
     with rag_tracer.trace_search(trace, search_query, request.top_k, search_mode) as search_span:
-        # Unlike the course's, in a worker thread, so that while the Search waits for OpenSearch, the worker's other
-        # requests do not wait with it (README.md). Like the course's, it returns every Chunk that matches, several of a
-        # Paper too.
-        search_results = await asyncio.to_thread(
-            opensearch_client.search_unified,
-            query=search_query,
-            query_embedding=query_embedding,
-            size=request.top_k,
-            from_=0,
-            categories=request.categories,
-            use_hybrid=request.use_hybrid and query_embedding is not None,
-            min_score=0.0,
+        found = await find_chunks(
+            opensearch_client, search_query, query_embedding, top_k=request.top_k, categories=request.categories
         )
 
-        # Extract chunks with minimal data for LLM
-        chunks = []
-        arxiv_ids = []
-        # Each Paper once, from its first Chunk, which is its best, as the hits are ranked. The course's sources come from
-        # a set, so in random order (README.md).
-        sources: dict[str, Source] = {}
-
-        for hit in search_results.get("hits", []):
-            arxiv_id = hit.get("arxiv_id", "")
-
-            # Build minimal chunk for LLM (only content + arxiv_id)
-            chunk_data = {
-                "arxiv_id": arxiv_id,
-                "chunk_text": hit.get("chunk_text", hit.get("abstract", "")),
-            }
-            chunks.append(chunk_data)
-
-            # The Paper, with the title and the PDF link its Chunk holds: the PDF of the Version held. The course's builds
-            # a link from the arXiv ID, which leads to arXiv's latest Version (README.md).
-            if arxiv_id:
-                arxiv_ids.append(arxiv_id)
-                sources.setdefault(arxiv_id, Source(arxiv_id=arxiv_id, title=hit["title"], pdf_url=hit["pdf_url"]))
-
         # End search span with essential metadata
-        rag_tracer.end_search(search_span, chunks, arxiv_ids, search_results.get("total", 0))
+        rag_tracer.end_search(search_span, found.chunks, found.arxiv_ids, found.total)
 
-    return chunks, list(sources.values()), search_mode
-
-
-async def _history(database: BaseDatabase, conversation_id: UUID | None, count: int) -> list[dict[str, str]]:
-    """
-    The Conversation's latest Answers, at most count, each as its question, as written, then its text, as user and
-    assistant messages, in the order they were saved. No messages for a question that starts a Conversation.
-
-    Raises:
-        ConversationNotFound: PostgreSQL holds no Conversation of that id
-    """
-    if conversation_id is None:
-        return []
-
-    def read() -> list[dict[str, str]]:
-        with database.get_session() as session:
-            latest = ConversationRepository(session).latest_answers(conversation_id, count)
-            return [
-                message
-                for answer in latest
-                for message in ({"role": "user", "content": answer.question}, {"role": "assistant", "content": answer.text})
-            ]
-
-    # In a worker thread, as the Search is, so that while it waits for PostgreSQL, the worker's other requests do not wait
-    # with it (README.md).
-    return await asyncio.to_thread(read)
+    return found.chunks, found.sources, search_mode
 
 
 async def _search_query(
@@ -163,42 +96,6 @@ async def _search_query(
     return rewrite.text or request.query
 
 
-async def _save_answer(
-    database: BaseDatabase,
-    request: AskRequest,
-    conversation_id: UUID,
-    *,
-    text: str,
-    sources: list[Source],
-    search_mode: str,
-    search_query: str,
-) -> None:
-    """
-    Save the Answer to the question, with what it was written with, in the Conversation the question continues, or, when
-    it gave none, in a new one of that id, which is saved with it.
-    """
-    answer = Answer(
-        question=request.query,
-        search_query=search_query,
-        text=text,
-        sources=[source.model_dump() for source in sources],
-        model=request.model,
-        top_k=request.top_k,
-        use_hybrid=request.use_hybrid,
-        categories=request.categories,
-        search_mode=search_mode,
-    )
-    starts_conversation = request.conversation_id is None
-
-    def save() -> None:
-        with database.get_session() as session:
-            ConversationRepository(session).save_answer(answer, conversation_id, starts_conversation=starts_conversation)
-
-    # In a worker thread, as the Search is, so that while it waits for PostgreSQL, the worker's other requests do not wait
-    # with it (README.md).
-    await asyncio.to_thread(save)
-
-
 async def _read_cache(cache_client: CacheClient, request: AskRequest) -> tuple[CachedResponse | None, bool]:
     """
     The cached response to the question, or None on a miss, and whether its Answer may be written to the cache. Unlike
@@ -223,7 +120,7 @@ async def _answer_from_cache(
     standalone question, the settings asked for and the cached search_mode, so that nothing tells it from a written
     Answer. The course's returns the cached response, which here holds no conversation_id (README.md).
     """
-    await _save_answer(
+    await save_answer(
         database,
         request,
         conversation_id,
@@ -297,7 +194,7 @@ async def ask_question(
             # earlier questions and Answers the Answer is written with, read before the Search, so that a Conversation that
             # does not exist costs none (README.md).
             with rag_tracer.trace_history(trace, request.conversation_id) as history_span:
-                history = await _history(database, request.conversation_id, settings.ollama_history_answers)
+                history = await read_history(database, request.conversation_id, settings.ollama_history_answers)
                 rag_tracer.end_history(history_span, history)
             # A follow-up is searched by the standalone question its model rewrites it into, with that history (README.md).
             search_query = await _search_query(ollama_client, request, history, rag_tracer, trace)
@@ -329,7 +226,7 @@ async def ask_question(
             # Once complete, the no-Chunk Answer too, as it is what the researcher sees. A failure before leaves the
             # Conversation as it was, and a failed first question leaves none (README.md).
             with rag_tracer.trace_save(trace, conversation_id):
-                await _save_answer(
+                await save_answer(
                     database,
                     request,
                     conversation_id,
@@ -418,7 +315,7 @@ async def ask_question_stream(
             # As /ask's, the question belongs to a Conversation, whose earlier questions and Answers the Answer is written
             # with, read before the Search, so that a Conversation that does not exist costs none (README.md).
             with rag_tracer.trace_history(trace, request.conversation_id) as history_span:
-                history = await _history(database, request.conversation_id, settings.ollama_history_answers)
+                history = await read_history(database, request.conversation_id, settings.ollama_history_answers)
                 rag_tracer.end_history(history_span, history)
             # As /ask's, a follow-up is searched by the standalone question its model rewrites it into (README.md).
             search_query = await _search_query(ollama_client, request, history, rag_tracer, trace)
@@ -433,7 +330,7 @@ async def ask_question_stream(
                 text = NO_CHUNK_ANSWER
                 # Saved too, as it is what the researcher sees, before its one event, which is the final one (README.md).
                 with rag_tracer.trace_save(trace, conversation_id):
-                    await _save_answer(
+                    await save_answer(
                         database,
                         request,
                         conversation_id,
@@ -527,7 +424,7 @@ async def ask_question_stream(
             # Conversation. A failure before, or the researcher disconnecting before the Answer is complete, saves
             # nothing. A disconnection once the save has begun does not stop it, as it runs in a worker thread (README.md).
             with rag_tracer.trace_save(trace, conversation_id):
-                await _save_answer(
+                await save_answer(
                     database,
                     request,
                     conversation_id,
