@@ -7,11 +7,12 @@ from contextlib import ExitStack
 from typing import Any
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter
 from fastapi.responses import StreamingResponse
 from src.db.interfaces.base import BaseDatabase
 from src.dependencies import CacheDep, DatabaseDep, EmbeddingsDep, LangfuseDep, OllamaDep, OpenSearchDep, SettingsDep
-from src.exceptions import CacheUnavailable, ConversationNotFound, OllamaException, OllamaModelNotFound, OpenSearchException
+from src.exceptions import CacheUnavailable
+from src.routers.failures import http_exception_for
 from src.schemas.api.ask import AskRequest, AskResponse, Source
 from src.services.answering import embed_for_search, find_chunks, read_history, save_answer
 from src.services.cache.client import CacheClient, CachedResponse
@@ -254,21 +255,8 @@ async def ask_question(
             logger.info(f"Successfully generated answer for query: '{request.query}'")
             return response
 
-        except ConversationNotFound as e:
-            raise HTTPException(status_code=404, detail="Conversation not found") from e
-        except OpenSearchException as e:
-            logger.error(f"Search error in ask endpoint: {e}")
-            raise HTTPException(status_code=503, detail="Search service is currently unavailable") from e
-        except OllamaModelNotFound as e:
-            logger.warning(f"Ollama does not have the model asked for: {e}")
-            raise HTTPException(status_code=422, detail=f"Ollama does not have the model {e.model!r}") from e
-        except OllamaException as e:
-            logger.error(f"Generation error in ask endpoint: {e}")
-            raise HTTPException(status_code=503, detail="LLM service is currently unavailable") from e
         except Exception as e:
-            # With its traceback, as the caller no longer gets the exception's text.
-            logger.exception("Error in ask endpoint")
-            raise HTTPException(status_code=500, detail="Failed to process question") from e
+            raise http_exception_for(e, "ask") from e
 
 
 @stream_router.post("/stream")
@@ -380,21 +368,8 @@ async def ask_question_stream(
                 first_piece = await anext(reply_stream, None)
                 generation_ends = generating.pop_all()
 
-        except ConversationNotFound as e:
-            raise HTTPException(status_code=404, detail="Conversation not found") from e
-        except OpenSearchException as e:
-            logger.error(f"Search error in stream endpoint: {e}")
-            raise HTTPException(status_code=503, detail="Search service is currently unavailable") from e
-        except OllamaModelNotFound as e:
-            logger.warning(f"Ollama does not have the model asked for: {e}")
-            raise HTTPException(status_code=422, detail=f"Ollama does not have the model {e.model!r}") from e
-        except OllamaException as e:
-            logger.error(f"Generation error in stream endpoint: {e}")
-            raise HTTPException(status_code=503, detail="LLM service is currently unavailable") from e
         except Exception as e:
-            # With its traceback, as the caller no longer gets the exception's text.
-            logger.exception("Error in stream endpoint")
-            raise HTTPException(status_code=500, detail="Failed to process question") from e
+            raise http_exception_for(e, "stream") from e
 
     async def generate_stream() -> AsyncGenerator[str, None]:
         try:
