@@ -386,8 +386,8 @@ class OllamaClient:
     ) -> Output:
         """
         Have a model write a structured output, such as the agent's judgements and its Rephrased question, through /api/chat
-        with the output's JSON schema as Ollama's format, as the standalone question is written. The course's agent asks
-        through langchain-ollama, for a method its Ollama client never defines (README.md).
+        with the output's JSON schema as Ollama's format, as the standalone question is written. The course's agent asks its
+        Ollama client for a LangChain model, with get_langchain_model, which the client never defines (README.md).
 
         Args:
             messages: The chat's messages that ask for the output
@@ -404,11 +404,14 @@ class OllamaClient:
                 before its JSON is closed
             OllamaException: Ollama does not answer, or fails
         """
+        # In at most 512 tokens, far more than a judgement's few sentences of reasoning need, as Ollama holds the model to
+        # the schema until its JSON is closed, which a model may never do: an output cut off there does not match its
+        # schema, and fails the question within seconds rather than after OLLAMA_TIMEOUT.
         response = await self.chat(
             model=model,
             messages=messages,
             format=output_type.model_json_schema(),
-            options={"temperature": temperature, "num_ctx": self.num_ctx},
+            options={"temperature": temperature, "num_ctx": self.num_ctx, "num_predict": 512},
         )
         try:
             return output_type.model_validate_json(response.get("message", {}).get("content", ""))

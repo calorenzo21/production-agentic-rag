@@ -160,11 +160,21 @@ async def test_the_judgements_and_the_rephrased_question_are_asked_with_the_cour
     await client.post(ASK_AGENTIC, json={"query": "attention", **BY_WORDS_ALONE})
 
     scope, grade, rephrase, _, _ = ollama.chat_requests
-    # Each as the chat's one message, held to its structured output's schema, at the course's temperature.
+    # Each as the chat's one message, held to its structured output's schema, at the course's temperature, in at most 512
+    # tokens, so that a model that never closes its JSON is stopped within seconds.
     assert [
-        (len(request["messages"]), sorted(request["format"]["properties"]), request["options"]["temperature"])
+        (
+            len(request["messages"]),
+            sorted(request["format"]["properties"]),
+            request["options"]["temperature"],
+            request["options"].get("num_predict"),
+        )
         for request in (scope, grade, rephrase)
-    ] == [(1, ["reason", "score"], 0), (1, ["binary_score", "reasoning"], 0), (1, ["reasoning", "rewritten_query"], 0.3)]
+    ] == [
+        (1, ["reason", "score"], 0, 512),
+        (1, ["binary_score", "reasoning"], 0, 512),
+        (1, ["reasoning", "rewritten_query"], 0.3, 512),
+    ]
     assert [request["messages"][0]["content"].splitlines()[0] for request in (scope, rephrase)] == [
         "You are a guardrail evaluator assessing whether a user query is within the scope of academic research papers from "
         "arXiv in Computer Science, AI, and Machine Learning.",
