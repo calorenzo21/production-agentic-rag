@@ -431,13 +431,18 @@ def ask_the_agent(question: str, conversations_started: set[str]) -> dict:
 def test_a_real_question_plainly_in_scope_gets_the_agents_answer_with_papers_rag_db_holds_as_sources_saved_with_its_steps(
     conversations_started: set[str],
 ) -> None:
-    answer = ask_the_agent("What can language models do?", conversations_started)
+    # About the Paper rag_db has held longest, which later Ingestions leave as it is, as the model judges the Chunks a
+    # question as broad as /ask's finds unsuitable, and the Answer then hangs on the Rephrased question it writes.
+    oldest = superuser_sql("rag_db", "SELECT arxiv_id || '|' || title FROM papers ORDER BY published_date, arxiv_id LIMIT 1")
+    arxiv_id, title = oldest.split("|", 1)
+
+    answer = ask_the_agent(f"What does the paper '{title}' propose?", conversations_started)
 
     assert answer["answer"], answer
-    # Each Source with the PDF link of the Version rag_db holds.
+    # Each Source with the PDF link of the Version rag_db holds, the Paper asked about among them.
     held = set(superuser_sql("rag_db", "SELECT arxiv_id, pdf_url FROM papers").splitlines())
     sources = {f"{source['arxiv_id']}|{source['pdf_url']}" for source in answer["sources"]}
-    assert sources, answer
+    assert arxiv_id in {source["arxiv_id"] for source in answer["sources"]}, answer
     assert sources <= held
     assert answer["reasoning_steps"][0]["in_scope"] is True, answer
     # Saved, with whether the agent wrote it and its steps, which the migration added to the real PostgreSQL.
