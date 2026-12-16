@@ -27,6 +27,8 @@ SEARCH_UNAVAILABLE = {"detail": "Search service is currently unavailable"}
 LLM_UNAVAILABLE = {"detail": "LLM service is currently unavailable"}
 # The event that ends a stream that fails once open, whatever the failure, so that its text never reaches the caller.
 ANSWER_FAILED = {"error": "Failed to complete the answer"}
+# What the API answers any other failure before the stream opens, so that its text never reaches the caller either.
+FAILED_TO_PROCESS = {"detail": "Failed to process question"}
 # What the API answers a question in a Conversation that PostgreSQL does not hold.
 CONVERSATION_NOT_FOUND = {"detail": "Conversation not found"}
 # The Answer when no Chunk matches, which no model writes, the course's /ask's, where the course's /stream says "No relevant
@@ -86,6 +88,16 @@ async def test_a_question_answers_503_without_the_exceptions_text_when_opensearc
 
     # Where the course's answers 200, with a stream whose one event says that the Search service is unavailable.
     assert (response.status_code, response.json(), ollama.chat_requests) == (503, SEARCH_UNAVAILABLE, [])
+
+
+async def test_a_question_answers_500_without_the_exceptions_text_before_its_stream_opens_when_postgresql_fails_to_save(
+    postgresql_refusing_answers: None, client: AsyncClient
+) -> None:
+    # No Chunk matches, so its Answer, which no model writes, is saved before the stream opens.
+    response = await client.post(STREAM, json={"query": "attention"})
+
+    listed = (await client.get("/api/v1/conversations")).json()
+    assert (response.status_code, response.json(), listed["total"]) == (500, FAILED_TO_PROCESS, 0)
 
 
 @pytest.mark.parametrize("failure", list(OllamaFailure), ids=lambda failure: failure.value)

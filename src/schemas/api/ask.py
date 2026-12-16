@@ -44,15 +44,22 @@ class Source(BaseModel):
     pdf_url: str = Field(..., description="The PDF of the Version the curator holds")
 
 
-class AskResponse(BaseModel):
-    """Response model for RAG question answering."""
+class AnswerResponse(BaseModel):
+    """
+    What a question gets back, through /ask or the agent's /ask-agentic: its Answer, with its Sources, what it was written
+    from, and the Conversation it was saved in.
+    """
 
     query: str = Field(..., description="Original user question")
     answer: str = Field(..., description="Generated answer from LLM")
     # Papers, where the course's are links to their PDFs (README.md).
     sources: list[Source] = Field(..., description="Source papers, each once, in the order of its best chunk")
     chunks_used: int = Field(..., description="Number of chunks used for generation")
-    search_mode: str = Field(..., description="Search mode used: bm25 or hybrid")
+    # Null only when no Search ran, as for the agent's refusal of an Out-of-scope question, so /ask's narrows it. The
+    # course's agent echoes use_hybrid (README.md).
+    search_mode: str | None = Field(
+        ..., description="The Search the Answer was written from, or the last that ran: bm25 or hybrid, or null when none ran"
+    )
     # Not in the course, which answers each question on its own (README.md).
     search_query: str = Field(
         ...,
@@ -62,6 +69,13 @@ class AskResponse(BaseModel):
         ),
     )
     conversation_id: UUID = Field(..., description="The Conversation the Answer was saved in, new when the question gave none")
+
+
+class AskResponse(AnswerResponse):
+    """Response model for RAG question answering."""
+
+    # Never null, as /ask searches for every question.
+    search_mode: str = Field(..., description="Search mode used: bm25 or hybrid")
 
     model_config = ConfigDict(
         json_schema_extra={
@@ -126,13 +140,10 @@ class RephraseStep(BaseModel):
 ReasoningStep = Annotated[ScopeStep | SearchStep | GradeStep | RephraseStep, Field(discriminator="step")]
 
 
-class AgenticAskResponse(AskResponse):
+# Unlike /ask's, its search_mode is null when no Search ran, as for an Out-of-scope question.
+class AgenticAskResponse(AnswerResponse):
     """Response model for a question the agent answered: /ask's, with the steps the agent took."""
 
-    # Unlike /ask's, null when no Search ran, as for an Out-of-scope question. The course's echoes use_hybrid (README.md).
-    search_mode: str | None = Field(  # type: ignore[assignment]
-        ..., description="The Search the Answer was written from, or the last that ran: bm25 or hybrid, or null when none ran"
-    )
     reasoning_steps: list[ReasoningStep] = Field(..., description="The steps the agent took, in order")
     retrieval_attempts: int = Field(..., description="How many Searches the agent ran, at most 2")
     # Null until the agent is traced.

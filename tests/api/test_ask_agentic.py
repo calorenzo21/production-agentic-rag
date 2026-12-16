@@ -497,6 +497,21 @@ async def test_a_question_answers_503_and_saves_nothing_when_opensearch_does_not
     assert (response.status_code, response.json(), await conversations_held(client)) == (503, SEARCH_UNAVAILABLE, 0)
 
 
+async def test_a_question_answers_500_without_the_exceptions_text_and_saves_nothing_when_postgresql_fails_to_save(
+    postgresql_refusing_answers: None, client: AsyncClient, ollama: FakeOllama
+) -> None:
+    # Refused, so that its Answer reaches the saving without a Search.
+    ollama.writes_next(OUT_OF_SCOPE)
+
+    response = await client.post(ASK_AGENTIC, json={"query": "How do I bake bread?"})
+
+    assert (response.status_code, response.json(), await conversations_held(client)) == (
+        500,
+        {"detail": "Failed to process question"},
+        0,
+    )
+
+
 async def test_the_agent_neither_reads_the_cache_nor_writes_it(
     client: AsyncClient, database: BaseDatabase, redis: Redis, ollama: FakeOllama
 ) -> None:

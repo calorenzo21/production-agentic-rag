@@ -22,7 +22,7 @@ from langgraph.runtime import Runtime
 from langgraph.types import Command
 from pydantic import BaseModel
 from src.exceptions import OllamaOutputUnusable
-from src.schemas.api.ask import AskRequest, GradeStep, RephraseStep, ScopeStep, SearchStep, Source
+from src.schemas.api.ask import AskRequest, GradeStep, ReasoningStep, RephraseStep, ScopeStep, SearchStep, Source
 from src.services.agents.config import GUARDRAIL_THRESHOLD, MAX_RETRIEVAL_ATTEMPTS
 from src.services.agents.models import GradeDocuments, GuardrailScoring, QueryRewriteOutput
 from src.services.agents.prompts import (
@@ -41,8 +41,6 @@ logger = logging.getLogger(__name__)
 
 # The reasoning of the judgement of a Search that found no Chunk, which no model is asked for, as in the course.
 NO_CHUNK_FOUND = "The Search found no Chunks."
-
-Step = ScopeStep | SearchStep | GradeStep | RephraseStep
 
 
 @dataclass(frozen=True)
@@ -67,28 +65,25 @@ class Search:
 
 
 @dataclass(frozen=True)
-class AgentAnswer:
+class WrittenAnswer:
     """
-    The Answer the agent wrote, with its Sources, how many Chunks it was written from and the Search they came from, none
-    for an Out-of-scope question, the steps it took and how many Searches it ran.
+    The Answer the agent gives, a refusal included: its text, its Sources, how many Chunks it was written from, and the
+    search_mode of the Search they came from, or of the last that ran, none for an Out-of-scope question.
     """
 
     text: str
     sources: list[Source]
     chunks_used: int
     search_mode: str | None
-    reasoning_steps: list[Step]
-    retrieval_attempts: int
 
 
 @dataclass(frozen=True)
-class _Reply:
-    """What the graph's last step replies: the Answer's text, its Sources and what it was written from."""
+class AgentRun:
+    """A question's run of the agent: the Answer it gave, the steps it took, and how many Searches it ran."""
 
-    text: str
-    sources: list[Source]
-    chunks_used: int
-    search_mode: str | None
+    answer: WrittenAnswer
+    reasoning_steps: list[ReasoningStep]
+    retrieval_attempts: int
 
 
 class AgentState(TypedDict):
@@ -106,8 +101,9 @@ class AgentState(TypedDict):
     retrieval_attempts: int
     in_scope: bool
     relevant: bool
-    steps: Annotated[list[Step], operator.add]
-    reply: _Reply | None
+    steps: Annotated[list[ReasoningStep], operator.add]
+    # The Answer, once the graph's last step gives it.
+    answer: WrittenAnswer | None
 
 
 async def _structured_output[Output: BaseModel](
@@ -163,7 +159,8 @@ def after_guardrail(state: AgentState) -> str:
 
 async def out_of_scope(state: AgentState) -> dict[str, Any]:
     """The refusal of an Out-of-scope question, the course's, which quotes it, as an Answer without Sources or a Search."""
-    return {"reply": _Reply(OUT_OF_SCOPE_ANSWER.format(question=state["question"]), sources=[], chunks_used=0, search_mode=None)}
+    refusal = WrittenAnswer(OUT_OF_SCOPE_ANSWER.format(question=state["question"]), sources=[], chunks_used=0, search_mode=None)
+    return {"answer": refusal}
 
 
 async def retrieve(state: AgentState) -> dict[str, Any]:
@@ -254,12 +251,13 @@ async def generate_answer(state: AgentState, runtime: Runtime[Context]) -> dict[
     context, search = runtime.context, _latest_search(state)
     messages = context.ollama_client.prompt_builder.create_rag_messages(context.request.query, search.found.chunks)
     reply = await context.ollama_client.generate_rag_answer(messages, model=context.request.model)
-    return {"reply": _Reply(reply.text, search.found.sources, len(search.found.chunks), search.search_mode)}
+    return {"answer": WrittenAnswer(reply.text, search.found.sources, len(search.found.chunks), search.search_mode)}
 
 
 async def no_relevant_papers(state: AgentState) -> dict[str, Any]:
     """The course's reply when no Search found Chunks that suit the question, as an Answer without Sources."""
-    return {"reply": _Reply(NO_RELEVANT_PAPERS_ANSWER, sources=[], chunks_used=0, search_mode=_latest_search(state).search_mode)}
+    reply = WrittenAnswer(NO_RELEVANT_PAPERS_ANSWER, sources=[], chunks_used=0, search_mode=_latest_search(state).search_mode)
+    return {"answer": reply}
 
 
 def _build_graph() -> CompiledStateGraph[AgentState, Context, AgentState, AgentState]:
@@ -303,9 +301,10 @@ class AgenticRAGService:
         self.ollama_client = ollama_client
         self.graph = _build_graph()
 
-    async def ask(self, request: AskRequest) -> AgentAnswer:
+    async def ask(self, request: AskRequest) -> AgentRun:
         """
-        The agent's Answer to the question, as written, with the question's model, top_k, Search mode and Categories.
+        The agent's run for the question, as written, with the question's model, top_k, Search mode and Categories: its
+        Answer, with the steps it took and how many Searches it ran.
 
         Raises:
             OpenSearchException: OpenSearch fails a Search
@@ -322,15 +321,8 @@ class AgenticRAGService:
             "in_scope": False,
             "relevant": False,
             "steps": [],
-            "reply": None,
+            "answer": None,
         }
         state = await self.graph.ainvoke(initial, context=context)
-        reply: _Reply = state["reply"]
-        return AgentAnswer(
-            text=reply.text,
-            sources=reply.sources,
-            chunks_used=reply.chunks_used,
-            search_mode=reply.search_mode,
-            reasoning_steps=state["steps"],
-            retrieval_attempts=state["retrieval_attempts"],
-        )
+        answer: WrittenAnswer = state["answer"]
+        return AgentRun(answer, reasoning_steps=state["steps"], retrieval_attempts=state["retrieval_attempts"])

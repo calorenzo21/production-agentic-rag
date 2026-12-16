@@ -29,6 +29,8 @@ BY_WORDS_ALONE = {"use_hybrid": False}
 SEARCH_UNAVAILABLE = {"detail": "Search service is currently unavailable"}
 # What the API answers when Ollama does not answer or fails, whatever the failure, so that its text never reaches the caller.
 LLM_UNAVAILABLE = {"detail": "LLM service is currently unavailable"}
+# What the API answers any other failure, so that its text never reaches the caller either.
+FAILED_TO_PROCESS = {"detail": "Failed to process question"}
 # What the API answers a question in a Conversation that PostgreSQL does not hold.
 CONVERSATION_NOT_FOUND = {"detail": "Conversation not found"}
 # The Answer when no Chunk matches, which no model writes, the course's /ask's, which /stream gives too.
@@ -307,6 +309,16 @@ async def test_a_question_answers_422_naming_a_model_ollama_does_not_have(
     response = await client.post(ASK, json={"query": "attention", "model": "llama3.2:3b"})
 
     assert (response.status_code, response.json()) == (422, {"detail": "Ollama does not have the model 'llama3.2:3b'"})
+
+
+async def test_a_question_answers_500_without_the_exceptions_text_and_leaves_no_conversation_when_postgresql_fails_to_save(
+    postgresql_refusing_answers: None, client: AsyncClient
+) -> None:
+    # No Chunk matches, so its Answer, which no model writes, reaches the saving at once.
+    response = await client.post(ASK, json={"query": "attention"})
+
+    listed = (await client.get(CONVERSATIONS)).json()
+    assert (response.status_code, response.json(), listed["total"]) == (500, FAILED_TO_PROCESS, 0)
 
 
 async def test_a_question_without_a_conversation_starts_one_whose_id_comes_back_and_a_question_with_it_continues_it(

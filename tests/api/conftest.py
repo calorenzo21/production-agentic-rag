@@ -9,6 +9,7 @@ from asgi_lifespan import LifespanManager
 from httpx import ASGITransport, AsyncClient
 from opensearchpy import OpenSearch
 from redis import Redis
+from sqlalchemy import text
 from src import main
 from src.config import get_settings
 from src.db.interfaces.base import BaseDatabase
@@ -117,6 +118,30 @@ def hanging_redis(redis_down: None) -> HangingServer:
     """Redis, which the test makes hang. Until then it is down, as redis_down makes it."""
     settings = get_settings().redis
     return HangingServer(settings.host, settings.port)
+
+
+@pytest.fixture
+def postgresql_refusing_answers(database: BaseDatabase) -> Iterator[None]:
+    """
+    PostgreSQL fails to save any Answer, through a trigger that raises on each, so that saving fails with an error none of
+    the API's own exceptions names. The trigger is dropped after the test, before the tables are emptied.
+    """
+    with database.get_session() as session:
+        session.execute(
+            text(
+                "CREATE FUNCTION refuse_an_answer() RETURNS trigger LANGUAGE plpgsql "
+                "AS $$ BEGIN RAISE EXCEPTION 'PostgreSQL refuses the Answer'; END $$"
+            )
+        )
+        session.execute(
+            text("CREATE TRIGGER refuse_answers BEFORE INSERT ON answers FOR EACH ROW EXECUTE FUNCTION refuse_an_answer()")
+        )
+        session.commit()
+    yield
+    with database.get_session() as session:
+        session.execute(text("DROP TRIGGER refuse_answers ON answers"))
+        session.execute(text("DROP FUNCTION refuse_an_answer()"))
+        session.commit()
 
 
 @pytest.fixture

@@ -1,13 +1,10 @@
-import logging
 from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException
 from src.dependencies import AgenticRAGDep, DatabaseDep
-from src.exceptions import OllamaException, OllamaModelNotFound, OpenSearchException
+from src.routers.failures import http_exception_for
 from src.schemas.api.ask import AgenticAskResponse, AskRequest
 from src.services.answering import save_answer
-
-logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["agentic-rag"])
 
@@ -29,7 +26,8 @@ async def ask_agentic(request: AskRequest, agentic_rag: AgenticRAGDep, database:
     # Unlike the course's, which answers 500 with the exception's text, whatever the failure, it fails as /ask does, and
     # saves nothing (README.md).
     try:
-        answer = await agentic_rag.ask(request)
+        run = await agentic_rag.ask(request)
+        answer = run.answer
         # Once complete, a refusal too, as it is what the researcher sees.
         await save_answer(
             database,
@@ -39,21 +37,10 @@ async def ask_agentic(request: AskRequest, agentic_rag: AgenticRAGDep, database:
             sources=answer.sources,
             search_mode=answer.search_mode,
             search_query=request.query,
-            reasoning_steps=answer.reasoning_steps,
+            reasoning_steps=run.reasoning_steps,
         )
-    except OpenSearchException as e:
-        logger.error(f"Search error in ask-agentic endpoint: {e}")
-        raise HTTPException(status_code=503, detail="Search service is currently unavailable") from e
-    except OllamaModelNotFound as e:
-        logger.warning(f"Ollama does not have the model asked for: {e}")
-        raise HTTPException(status_code=422, detail=f"Ollama does not have the model {e.model!r}") from e
-    except OllamaException as e:
-        logger.error(f"Generation error in ask-agentic endpoint: {e}")
-        raise HTTPException(status_code=503, detail="LLM service is currently unavailable") from e
     except Exception as e:
-        # With its traceback, as the caller does not get the exception's text.
-        logger.exception("Error in ask-agentic endpoint")
-        raise HTTPException(status_code=500, detail="Failed to process question") from e
+        raise http_exception_for(e, "ask-agentic") from e
 
     return AgenticAskResponse(
         query=request.query,
@@ -63,8 +50,8 @@ async def ask_agentic(request: AskRequest, agentic_rag: AgenticRAGDep, database:
         search_mode=answer.search_mode,
         search_query=request.query,
         conversation_id=conversation_id,
-        reasoning_steps=answer.reasoning_steps,
-        retrieval_attempts=answer.retrieval_attempts,
+        reasoning_steps=run.reasoning_steps,
+        retrieval_attempts=run.retrieval_attempts,
         # The agent is not traced yet.
         trace_id=None,
     )
