@@ -5,6 +5,7 @@ from fastapi import Depends, Request
 from sqlalchemy.orm import Session
 from src.config import Settings, get_settings
 from src.db.interfaces.base import BaseDatabase
+from src.services.agents.agentic_rag import AgenticRAGService
 from src.services.cache.client import CacheClient
 from src.services.embeddings.jina_client import JinaEmbeddingsClient
 from src.services.langfuse.client import LangfuseTracer
@@ -55,6 +56,14 @@ def get_langfuse_tracer(request: Request) -> LangfuseTracer:
     return langfuse_tracer
 
 
+# Unlike the course's, which builds the agent on every request, passing its factory a model it does not take, so that
+# every call answers 500, the agent is built once, at startup (README.md).
+def get_agentic_rag(request: Request) -> AgenticRAGService:
+    """Get the agent from the request state."""
+    agentic_rag: AgenticRAGService = request.app.state.agentic_rag
+    return agentic_rag
+
+
 # Dependency annotations
 SettingsDep = Annotated[Settings, Depends(get_settings)]
 DatabaseDep = Annotated[BaseDatabase, Depends(get_database)]
@@ -64,3 +73,4 @@ EmbeddingsDep = Annotated[JinaEmbeddingsClient, Depends(get_embeddings_service)]
 OllamaDep = Annotated[OllamaClient, Depends(get_ollama_client)]
 CacheDep = Annotated[CacheClient, Depends(get_cache_client)]
 LangfuseDep = Annotated[LangfuseTracer, Depends(get_langfuse_tracer)]
+AgenticRAGDep = Annotated[AgenticRAGService, Depends(get_agentic_rag)]

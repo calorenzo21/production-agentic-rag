@@ -6,9 +6,15 @@ from dataclasses import dataclass
 from typing import Any
 
 import httpx
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 from src.config import Settings
-from src.exceptions import OllamaConnectionError, OllamaException, OllamaModelNotFound, OllamaTimeoutError
+from src.exceptions import (
+    OllamaConnectionError,
+    OllamaException,
+    OllamaModelNotFound,
+    OllamaOutputUnusable,
+    OllamaTimeoutError,
+)
 from src.schemas.ollama import StandaloneQuestion
 from src.services.ollama.prompts import RAGPromptBuilder
 
@@ -374,6 +380,40 @@ class OllamaClient:
             logger.warning("The rewrite of a follow-up holds no standalone question")
             return ChatReply.of(response, "")
         return ChatReply.of(response, rewrite.question.strip())
+
+    async def write_structured_output[Output: BaseModel](
+        self, messages: list[dict[str, str]], model: str, output_type: type[Output], *, temperature: float
+    ) -> Output:
+        """
+        Have a model write a structured output, such as the agent's judgements and its Rephrased question, through /api/chat
+        with the output's JSON schema as Ollama's format, as the standalone question is written. The course's agent asks
+        through langchain-ollama, for a method its Ollama client never defines (README.md).
+
+        Args:
+            messages: The chat's messages that ask for the output
+            model: Model to use: the question's own
+            output_type: The structured output's model, whose JSON schema the model is held to
+            temperature: The temperature to write at
+
+        Returns:
+            The structured output
+
+        Raises:
+            OllamaModelNotFound: Ollama does not have the model
+            OllamaOutputUnusable: The model wrote JSON that does not match the output's schema, as when Ollama stops it
+                before its JSON is closed
+            OllamaException: Ollama does not answer, or fails
+        """
+        response = await self.chat(
+            model=model,
+            messages=messages,
+            format=output_type.model_json_schema(),
+            options={"temperature": temperature, "num_ctx": self.num_ctx},
+        )
+        try:
+            return output_type.model_validate_json(response.get("message", {}).get("content", ""))
+        except ValidationError as e:
+            raise OllamaOutputUnusable(f"The model's {output_type.__name__} does not match its schema: {e}") from e
 
     async def generate_rag_answer(self, messages: list[dict[str, str]], model: str = "llama3.2") -> ChatReply:
         """

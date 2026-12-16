@@ -103,8 +103,9 @@ class FakeOllama:
     Ollama's API over HTTP, as the native Ollama serves it. It tells its version through /api/version, which the health
     check asks for, and through /api/chat, a model writes the Answer the test chose, or the message the test chose for that
     request, as the structured output the request asks for, or else as text, whole, or streamed in its pieces, one JSON
-    line each, then a line that says it is done. Any model writes it but those the test says Ollama lacks, so that a test
-    of a question need not say which models Ollama has. Through /api/tags, it lists only the models the test says it has,
+    line each, then a line that says it is done, or the structured output the test chose whole, such as a judgement's.
+    Any model writes it but those the test says Ollama lacks, so that a test of a question need not say which models
+    Ollama has. Through /api/tags, it lists only the models the test says it has,
     and through /api/show, it tells each one's capabilities, which the test chose, but for a model it lacks. It fails the
     next requests, or every request, or those to one path, once the test says so, though /api/version only when it is
     down, until the test says it recovers, breaks off or stalls every stream once the test says so, and keeps the body of
@@ -116,14 +117,14 @@ class FakeOllama:
     def __init__(self) -> None:
         self.pieces: tuple[str, ...] = AN_ANSWER_IN_PIECES
         # The messages the next chat requests' models write, one each, in order, before the Answer again, each with whether
-        # it is written as the structured output the request asks for.
-        self.next_messages: deque[tuple[str, bool]] = deque()
+        # it is written as the structured output the request asks for, or a structured output whole.
+        self.next_messages: deque[tuple[str | dict[str, Any], bool]] = deque()
         # The tokens read and written of the next chat requests, one pair each, in order, before TOKEN_COUNTS again.
         self.next_token_counts: deque[tuple[int, int]] = deque()
         self.lacking: set[str] = set()
         # The models Ollama lists, in the order it lists them, each with its capabilities.
         self.listed: dict[str, tuple[str, ...]] = {}
-        self.next_failures: deque[Failure] = deque()
+        self.next_failures: deque[Failure | None] = deque()
         self.failure: Failure | None = None
         # The path of the requests that fail, or None when every request does.
         self.failing_path: str | None = None
@@ -143,11 +144,12 @@ class FakeOllama:
         """Have every model write the Answer these pieces of text make, in which a streamed Answer comes."""
         self.pieces = pieces
 
-    def writes_next(self, *messages: str, as_structured_output: bool = True) -> None:
+    def writes_next(self, *messages: str | dict[str, Any], as_structured_output: bool = True) -> None:
         """
         Have the models of the next chat requests write these messages, one each, in order, then the Answer again, as a
-        model writes a standalone question before the Answer to a follow-up. Not as structured output, each is written as
-        it is, whatever the request asks for, as when Ollama stops a model before its JSON is closed.
+        model writes a standalone question before the Answer to a follow-up, or the agent's judgements before its Answer.
+        A dict is a structured output whole, such as a judgement's, written as JSON. Not as structured output, each text
+        is written as it is, whatever the request asks for, as when Ollama stops a model before its JSON is closed.
         """
         self.next_messages.extend((message, as_structured_output) for message in messages)
 
@@ -172,8 +174,11 @@ class FakeOllama:
         """
         self.listed[model] = capabilities
 
-    def fails_next(self, *failures: Failure) -> None:
-        """Fail the next requests, one failure each, in order, then answer again."""
+    def fails_next(self, *failures: Failure | None) -> None:
+        """
+        Fail the next requests, one failure each, in order, then answer again. None answers its request, so that a later
+        one fails, as when Ollama fails one of the agent's steps after answering those before it.
+        """
         self.next_failures.extend(failures)
 
     def keeps_failing(self, failure: Failure, *, on: str | None = None) -> None:
@@ -249,10 +254,13 @@ class FakeOllama:
             return _not_found(model)
         # The message the test chose for this request, in one piece, or else the Answer.
         pieces, as_structured_output = self.pieces, True
+        token_counts = self.next_token_counts.popleft() if self.next_token_counts else TOKEN_COUNTS
         if self.next_messages:
             message, as_structured_output = self.next_messages.popleft()
+            # A structured output whole, such as a judgement's, as the model writes it.
+            if isinstance(message, dict):
+                return httpx.Response(200, json={**_reply(model, json.dumps(message)), **_done(*token_counts)})
             pieces = (message,)
-        token_counts = self.next_token_counts.popleft() if self.next_token_counts else TOKEN_COUNTS
         # Ollama streams unless the request says not to.
         if body.get("stream", True):
             stream = _Stream(self, model, pieces, token_counts, request)

@@ -109,6 +109,14 @@ class OllamaModelNotFound(OllamaException):
         self.model = model
 
 
+# Week 7+: not in the course, whose agent falls back without a word when a model's output is unusable (README.md).
+class OllamaOutputUnusable(OllamaException):
+    """
+    Exception raised when a model writes output that cannot be used, such as a structured output that does not match its
+    schema, which fails the question as Ollama failing does.
+    """
+
+
 # Week 6+: cache exceptions. Not in the course, whose cache client reports a failed read as a miss (README.md).
 class CacheUnavailable(Exception):
     """Exception raised when Redis fails a read of the cache, or does not answer it in time."""

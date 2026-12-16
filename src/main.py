@@ -8,8 +8,9 @@ import uvicorn
 from fastapi import FastAPI
 from src.config import get_settings
 from src.db.factory import make_database
-from src.routers import conversations, hybrid_search, models, papers, ping
+from src.routers import agentic_ask, conversations, hybrid_search, models, papers, ping
 from src.routers.ask import ask_router, stream_router
+from src.services.agents.factory import make_agentic_rag_service
 from src.services.cache.factory import make_cache_client
 from src.services.embeddings.factory import make_embeddings_service
 from src.services.langfuse.factory import make_langfuse_tracer
@@ -66,6 +67,8 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     app.state.embeddings_service = embeddings_service
     ollama_client = make_ollama_client()
     app.state.ollama_client = ollama_client
+    # Once, with its graph compiled, where the course's builds it on every request (README.md).
+    app.state.agentic_rag = make_agentic_rag_service(opensearch_client, embeddings_service, ollama_client)
     # Unlike the course's, the cache's client does not reach Redis at startup, so the API starts without Redis (README.md).
     cache_client = make_cache_client(settings)
     app.state.cache_client = cache_client
@@ -102,6 +105,7 @@ app.include_router(ask_router, prefix="/api/v1")  # RAG question answering with 
 app.include_router(stream_router, prefix="/api/v1")  # Streaming RAG responses
 app.include_router(models.router, prefix="/api/v1")  # The models that can write an Answer
 app.include_router(conversations.router, prefix="/api/v1")  # The Conversations PostgreSQL holds
+app.include_router(agentic_ask.router, prefix="/api/v1")  # The agent's Answers
 
 
 if __name__ == "__main__":

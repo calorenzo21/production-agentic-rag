@@ -6,11 +6,12 @@ callers trace them, as they choose.
 
 import asyncio
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 from uuid import UUID
 
+from pydantic import BaseModel
 from src.db.interfaces.base import BaseDatabase
 from src.models.conversation import Answer
 from src.repositories.conversation import ConversationRepository
@@ -142,12 +143,14 @@ async def save_answer(
     *,
     text: str,
     sources: list[Source],
-    search_mode: str,
+    search_mode: str | None,
     search_query: str,
+    reasoning_steps: Sequence[BaseModel] | None = None,
 ) -> None:
     """
     Save the Answer to the question, with what it was written with, in the Conversation the question continues, or, when
-    it gave none, in a new one of that id, which is saved with it.
+    it gave none, in a new one of that id, which is saved with it. An Answer the agent wrote comes with its steps, as
+    /ask-agentic returns them, and no other does.
     """
     answer = Answer(
         question=request.query,
@@ -159,6 +162,8 @@ async def save_answer(
         use_hybrid=request.use_hybrid,
         categories=request.categories,
         search_mode=search_mode,
+        agentic=reasoning_steps is not None,
+        reasoning_steps=None if reasoning_steps is None else [step.model_dump() for step in reasoning_steps],
     )
     starts_conversation = request.conversation_id is None
 
