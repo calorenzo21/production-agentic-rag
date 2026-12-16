@@ -11,7 +11,7 @@ def make_langfuse_tracer(settings: Settings | None = None, transport: httpx.Base
     Create and return a Langfuse tracer instance.
 
     :param settings: Optional settings instance
-    :param transport: None reaches Langfuse over the network. Tests pass a transport that fakes Langfuse.
+    :param transport: None reaches Langfuse's public API over the network. Tests pass a transport that fakes it.
     :returns: Configured Langfuse tracer
     """
     if settings is None:

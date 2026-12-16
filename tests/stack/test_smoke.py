@@ -283,11 +283,22 @@ def test_the_real_question_asked_again_gets_its_answer_word_for_word_from_the_ca
     assert {**answer_again, "conversation_id": None} == {**real_answer, "conversation_id": None}
 
 
+def roots(trace: dict) -> list[dict]:
+    """The trace's root spans, the observations without a parent: its one root once Langfuse holds it, none until then."""
+    return [observation for observation in trace["observations"] if observation["parentObservationId"] is None]
+
+
+def root_of(trace: dict) -> dict:
+    """The trace's root span, which Langfuse holds."""
+    [root] = roots(trace)
+    return root
+
+
 def traced_question(answer: dict) -> dict | None:
     """
     The trace of the question that got the Answer, in its Conversation's session, read through Langfuse's public API with
-    the project's keys, with its observations, once Langfuse holds its end, which says whether it was a hit. None until
-    then.
+    the project's keys, with its observations, once Langfuse holds its root span, which ends with the question, its
+    metadata saying whether it was a hit. None until then.
     """
     keys = (ENV["LANGFUSE__PUBLIC_KEY"], ENV["LANGFUSE__SECRET_KEY"])
     listed = httpx.get(
@@ -295,10 +306,10 @@ def traced_question(answer: dict) -> dict | None:
     )
     assert listed.status_code == 200, listed.text
     for trace in listed.json()["data"]:
-        if trace["input"] == {"query": answer["query"]} and "cache_hit" in (trace["metadata"] or {}):
-            whole = httpx.get(f"{LANGFUSE_URL}/api/public/traces/{trace['id']}", auth=keys, timeout=10)
-            assert whole.status_code == 200, whole.text
-            traced: dict = whole.json()
+        whole = httpx.get(f"{LANGFUSE_URL}/api/public/traces/{trace['id']}", auth=keys, timeout=10)
+        assert whole.status_code == 200, whole.text
+        traced: dict = whole.json()
+        if any(root["input"] == {"query": answer["query"]} and "cache_hit" in (root["metadata"] or {}) for root in roots(traced)):
             return traced
     return None
 
@@ -321,17 +332,18 @@ def test_the_real_question_and_its_hit_are_traced_in_langfuse_each_in_its_conver
 ) -> None:
     written, hit = traced_questions(real_answer, answer_again)
 
-    assert (written["sessionId"], written["userId"], written["metadata"]["cache_hit"]) == (
+    # Whether the Answer came from the cache, with the Answer, on the trace's root span.
+    assert (written["sessionId"], written["userId"], root_of(written)["metadata"]["cache_hit"]) == (
         real_answer["conversation_id"],
         None,
         False,
     )
-    assert (hit["sessionId"], hit["metadata"]["cache_hit"], hit["output"]["answer"]) == (
+    assert (hit["sessionId"], root_of(hit)["metadata"]["cache_hit"], root_of(hit)["output"]["answer"]) == (
         answer_again["conversation_id"],
         True,
         real_answer["answer"],
     )
-    # Langfuse read the tokens the native Ollama counted for the Answer, which the API sends as the SDK v2's usage.
+    # Langfuse read the tokens the native Ollama counted for the Answer, which the API sends as the SDK v4's usage details.
     [generation] = [observation for observation in written["observations"] if observation["name"] == "llm_generation"]
     assert generation["usageDetails"]["input"] > 0, generation
     assert generation["usageDetails"]["output"] > 0, generation
@@ -377,7 +389,8 @@ def test_the_real_follow_up_and_hit_through_stream_are_traced_in_langfuse_each_i
         {"conversation_id": streamed_again[0]["conversation_id"], "query": real_answer["query"]},
     )
 
-    assert (follow_up["metadata"]["cache_hit"], hit["metadata"]["cache_hit"], hit["output"]["answer"]) == (
+    follow_up_root, hit_root = root_of(follow_up), root_of(hit)
+    assert (follow_up_root["metadata"]["cache_hit"], hit_root["metadata"]["cache_hit"], hit_root["output"]["answer"]) == (
         False,
         True,
         real_answer["answer"],
