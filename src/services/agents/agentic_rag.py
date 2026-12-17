@@ -4,7 +4,9 @@ The agent: the course's graph, from its code at week7.0 rather than its README, 
 It judges whether the question is in scope, and refuses an Out-of-scope question without a Search. Otherwise it searches,
 judges whether the Chunks found suit the question, searches once more with a Rephrased question when they do not, and
 writes the Answer from the Chunks that suit it, or says that no Search found any. Every step runs with the question's
-settings, and any failure fails the question, where the course's falls back without a word.
+settings, and any failure fails the question, where the course's falls back without a word. Unlike the course's, which
+answers each question on its own, a follow-up is first rewritten into its Standalone question, which the agent works
+from, and its Answer is written with the Conversation's earlier questions and Answers, as /ask's (README.md).
 """
 
 import logging
@@ -22,7 +24,16 @@ from langgraph.runtime import Runtime
 from langgraph.types import Command
 from pydantic import BaseModel
 from src.exceptions import OllamaOutputUnusable
-from src.schemas.api.ask import AskRequest, GradeStep, ReasoningStep, RephraseStep, ScopeStep, SearchStep, Source
+from src.schemas.api.ask import (
+    AskRequest,
+    GradeStep,
+    ReasoningStep,
+    RephraseStep,
+    ScopeStep,
+    SearchStep,
+    Source,
+    StandaloneStep,
+)
 from src.services.agents.config import GUARDRAIL_THRESHOLD, MAX_RETRIEVAL_ATTEMPTS
 from src.services.agents.models import GradeDocuments, GuardrailScoring, QueryRewriteOutput
 from src.services.agents.prompts import (
@@ -54,6 +65,8 @@ class Context:
     embeddings_client: JinaEmbeddingsClient
     ollama_client: OllamaClient
     request: AskRequest
+    # The Conversation's earlier questions and Answers, as user and assistant messages, none for its first question.
+    history: list[dict[str, str]]
 
 
 @dataclass(frozen=True)
@@ -79,11 +92,15 @@ class WrittenAnswer:
 
 @dataclass(frozen=True)
 class AgentRun:
-    """A question's run of the agent: the Answer it gave, the steps it took, and how many Searches it ran."""
+    """
+    A question's run of the agent: the Answer it gave, the steps it took, how many Searches it ran, and the question it
+    judged and searched for, a follow-up's Standalone question, or a Conversation's first question as written.
+    """
 
     answer: WrittenAnswer
     reasoning_steps: list[ReasoningStep]
     retrieval_attempts: int
+    search_query: str
 
 
 class AgentState(TypedDict):
@@ -92,7 +109,8 @@ class AgentState(TypedDict):
     saved, and the Chunks found reach the Answer, with their Sources, which the course's never writes (README.md).
     """
 
-    # The question the agent judges, searches for and rephrases: as written, for a Conversation's first question.
+    # The question the agent judges, searches for and rephrases: as written, for a Conversation's first question, and a
+    # follow-up's Standalone question once it is rewritten.
     question: str
     # What the next Search searches for: the question, then its Rephrased question.
     query: str
@@ -139,6 +157,26 @@ def _latest_search(state: AgentState) -> Search:
     return result.artifact
 
 
+def first_step(state: AgentState, runtime: Runtime[Context]) -> str:
+    """A follow-up is first rewritten into its Standalone question. A Conversation's first question is judged as written."""
+    return "standalone_question" if runtime.context.history else "guardrail"
+
+
+async def standalone_question(state: AgentState, runtime: Runtime[Context]) -> dict[str, Any]:
+    """
+    A follow-up's Standalone question, which the question's model rewrites it into with the Conversation's earlier
+    questions and Answers, as /ask's, or the follow-up as written when the rewrite holds none. The agent judges, searches
+    for and rephrases it, as a follow-up's pronouns make it look out of scope as written, and its words match nothing
+    useful in the Index. Not in the course, which answers each question on its own (README.md).
+    """
+    context = runtime.context
+    messages = context.ollama_client.prompt_builder.create_standalone_question_messages(context.request.query, context.history)
+    rewrite = await context.ollama_client.rewrite_as_standalone_question(messages, context.request.model)
+    standalone = rewrite.text or context.request.query
+    logger.info(f"Standalone question: {standalone!r}")
+    return {"question": standalone, "query": standalone, "steps": [StandaloneStep(question=standalone)]}
+
+
 async def guardrail(state: AgentState, runtime: Runtime[Context]) -> dict[str, Any]:
     """
     The scope judgement: the question's score from 0 to 100, with a reason, at temperature 0, as the course's. A failure
@@ -158,7 +196,10 @@ def after_guardrail(state: AgentState) -> str:
 
 
 async def out_of_scope(state: AgentState) -> dict[str, Any]:
-    """The refusal of an Out-of-scope question, the course's, which quotes it, as an Answer without Sources or a Search."""
+    """
+    The refusal of an Out-of-scope question, the course's, which quotes the question judged, a follow-up's Standalone
+    question, as an Answer without Sources or a Search.
+    """
     refusal = WrittenAnswer(OUT_OF_SCOPE_ANSWER.format(question=state["question"]), sources=[], chunks_used=0, search_mode=None)
     return {"answer": refusal}
 
@@ -244,12 +285,15 @@ async def rewrite_query(state: AgentState, runtime: Runtime[Context]) -> dict[st
 
 async def generate_answer(state: AgentState, runtime: Runtime[Context]) -> dict[str, Any]:
     """
-    The Answer, written from the suitable Chunks with /ask's prompt and the question as written, as /ask's, with their
-    Sources. The course's writes it with its own prompt, which allows citing Papers by title, for the latest Rephrased
-    question, without Sources, and returns the exception's text as the Answer when it fails (README.md).
+    The Answer, written from the suitable Chunks with /ask's prompt and the question as written, after the Conversation's
+    earlier questions and Answers, as /ask's, with their Sources. The course's writes it with its own prompt, which allows
+    citing Papers by title, for the latest Rephrased question, without Sources or a Conversation, and returns the
+    exception's text as the Answer when it fails (README.md).
     """
     context, search = runtime.context, _latest_search(state)
-    messages = context.ollama_client.prompt_builder.create_rag_messages(context.request.query, search.found.chunks)
+    messages = context.ollama_client.prompt_builder.create_rag_messages(
+        context.request.query, search.found.chunks, context.history
+    )
     reply = await context.ollama_client.generate_rag_answer(messages, model=context.request.model)
     return {"answer": WrittenAnswer(reply.text, search.found.sources, len(search.found.chunks), search.search_mode)}
 
@@ -261,9 +305,13 @@ async def no_relevant_papers(state: AgentState) -> dict[str, Any]:
 
 
 def _build_graph() -> CompiledStateGraph[AgentState, Context, AgentState, AgentState]:
-    """The course's graph, compiled, with the Search left only once two have run, rather than after a third tool call."""
+    """
+    The course's graph, compiled, with a follow-up rewritten into its Standalone question before its scope judgement, and
+    the Search left only once two have run, rather than after a third tool call.
+    """
     workflow = StateGraph(AgentState, context_schema=Context, input_schema=AgentState, output_schema=AgentState)
 
+    workflow.add_node("standalone_question", standalone_question)
     workflow.add_node("guardrail", guardrail)
     workflow.add_node("out_of_scope", out_of_scope)
     workflow.add_node("retrieve", retrieve)
@@ -274,7 +322,8 @@ def _build_graph() -> CompiledStateGraph[AgentState, Context, AgentState, AgentS
     workflow.add_node("generate_answer", generate_answer)
     workflow.add_node("no_relevant_papers", no_relevant_papers)
 
-    workflow.add_edge(START, "guardrail")
+    workflow.add_conditional_edges(START, first_step, ["standalone_question", "guardrail"])
+    workflow.add_edge("standalone_question", "guardrail")
     workflow.add_conditional_edges("guardrail", after_guardrail, ["retrieve", "out_of_scope"])
     workflow.add_edge("out_of_scope", END)
     workflow.add_edge("retrieve", "tool_retrieve")
@@ -301,10 +350,15 @@ class AgenticRAGService:
         self.ollama_client = ollama_client
         self.graph = _build_graph()
 
-    async def ask(self, request: AskRequest) -> AgentRun:
+    async def ask(self, request: AskRequest, history: list[dict[str, str]]) -> AgentRun:
         """
-        The agent's run for the question, as written, with the question's model, top_k, Search mode and Categories: its
-        Answer, with the steps it took and how many Searches it ran.
+        The agent's run for the question, with the question's model, top_k, Search mode and Categories: its Answer, with
+        the steps it took and how many Searches it ran.
+
+        Args:
+            request: The question, as written, with its settings
+            history: The Conversation's earlier questions and Answers, as user and assistant messages, none for its first
+                question
 
         Raises:
             OpenSearchException: OpenSearch fails a Search
@@ -312,7 +366,7 @@ class AgenticRAGService:
             OllamaOutputUnusable: A judgement or the Rephrased question does not match its schema
             OllamaException: Ollama does not answer, or fails, at any step
         """
-        context = Context(self.opensearch_client, self.embeddings_client, self.ollama_client, request)
+        context = Context(self.opensearch_client, self.embeddings_client, self.ollama_client, request, history)
         initial: AgentState = {
             "question": request.query,
             "query": request.query,
@@ -325,4 +379,9 @@ class AgenticRAGService:
         }
         state = await self.graph.ainvoke(initial, context=context)
         answer: WrittenAnswer = state["answer"]
-        return AgentRun(answer, reasoning_steps=state["steps"], retrieval_attempts=state["retrieval_attempts"])
+        return AgentRun(
+            answer,
+            reasoning_steps=state["steps"],
+            retrieval_attempts=state["retrieval_attempts"],
+            search_query=state["question"],
+        )

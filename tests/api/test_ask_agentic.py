@@ -1,9 +1,9 @@
 """
-A first question answered by the agent through /ask-agentic, against a real PostgreSQL, OpenSearch and Redis, all
-disposable, with Jina AI and Ollama faked at their HTTP edges. The fake Ollama writes each judgement and each Rephrased
-question as the test sets it, as the structured output the agent asks for, then the Answer. The Papers whose Chunks an
-Answer is written from are stored as the Ingestion stores them, then indexed with the indexing module, as the DAG indexes
-them.
+Questions answered by the agent through /ask-agentic, a Conversation's first and its follow-ups, against a real
+PostgreSQL, OpenSearch and Redis, all disposable, with Jina AI and Ollama faked at their HTTP edges. The fake Ollama writes
+each follow-up's Standalone question, each judgement and each Rephrased question as the test sets it, as the structured
+output the agent asks for, then the Answer. The Papers whose Chunks an Answer is written from are stored as the Ingestion
+stores them, then indexed with the indexing module, as the DAG indexes them.
 """
 
 import re
@@ -29,6 +29,7 @@ CONVERSATIONS = "/api/v1/conversations"
 BY_WORDS_ALONE = {"use_hybrid": False}
 SEARCH_UNAVAILABLE = {"detail": "Search service is currently unavailable"}
 LLM_UNAVAILABLE = {"detail": "LLM service is currently unavailable"}
+CONVERSATION_NOT_FOUND = {"detail": "Conversation not found"}
 
 # The judgements and the Rephrased question as the model writes them, in the course's structured outputs.
 IN_SCOPE = {"score": 82, "reason": "It asks about a research topic in machine learning."}
@@ -76,6 +77,20 @@ async def hold_two_papers(database: BaseDatabase) -> None:
         paper("2411.00001", title="Attention in transformers", abstract="Attention weighs words."),
         paper("2411.00002", title="Speech recognition for children"),
     )
+
+
+async def ask_the_agent_first(client: AsyncClient, ollama: FakeOllama, question: str) -> dict[str, Any]:
+    """The agent's Answer to a Conversation's first question, judged in scope, whose first Chunks suit it."""
+    ollama.writes_next(IN_SCOPE, SUITABLE)
+    response = await client.post(ASK_AGENTIC, json={"query": question, **BY_WORDS_ALONE})
+    assert response.status_code == 200, response.text
+    answer: dict[str, Any] = response.json()
+    return answer
+
+
+def continuing(answer: dict[str, Any]) -> dict[str, str]:
+    """What a follow-up adds to its request to continue the Conversation the Answer was saved in."""
+    return {"conversation_id": answer["conversation_id"]}
 
 
 async def conversations_held(client: AsyncClient) -> int:
@@ -567,17 +582,234 @@ async def test_opening_a_conversation_tells_which_answers_the_agent_wrote_with_i
     assert (asks["agentic"], asks["reasoning_steps"]) == (False, None)
 
 
-async def test_a_question_that_continues_a_conversation_answers_422_until_the_agent_answers_follow_ups(
+async def test_a_follow_up_continues_its_conversation_and_one_in_a_conversation_that_does_not_exist_answers_404(
     client: AsyncClient, database: BaseDatabase, ollama: FakeOllama
 ) -> None:
     await hold_two_papers(database)
-    first = (await client.post(ASK, json={"query": "attention"})).json()
+    first = await ask_the_agent_first(client, ollama, "attention")
+    ollama.writes_next("What does attention cost?", IN_SCOPE, SUITABLE)
 
-    response = await client.post(ASK_AGENTIC, json={"query": "And its cost?", "conversation_id": first["conversation_id"]})
+    follow_up = await client.post(ASK_AGENTIC, json={"query": "What does it cost?", **continuing(first), **BY_WORDS_ALONE})
+    asked = len(ollama.chat_requests)
+    unknown = await client.post(ASK_AGENTIC, json={"query": "What does it cost?", "conversation_id": str(uuid.uuid4())})
 
-    assert (response.status_code, response.json()) == (
-        422,
-        {"detail": "The agent answers only a Conversation's first question for now"},
+    assert follow_up.status_code == 200, follow_up.text
+    assert follow_up.json()["conversation_id"] == first["conversation_id"]
+    answers = await opened_answers(client, first["conversation_id"])
+    assert [answer["question"] for answer in answers] == ["attention", "What does it cost?"]
+    # Before any model was asked, and with nothing saved.
+    assert (unknown.status_code, unknown.json(), len(ollama.chat_requests), await conversations_held(client)) == (
+        404,
+        CONVERSATION_NOT_FOUND,
+        asked,
+        1,
     )
-    # The first question's Answer was the only one asked of a model.
-    assert len(ollama.chat_requests) == 1
+
+
+async def test_a_follow_up_is_judged_searched_and_rephrased_from_its_standalone_question_rather_than_as_written(
+    client: AsyncClient, database: BaseDatabase, ollama: FakeOllama
+) -> None:
+    await hold_two_papers(database)
+    first = await ask_the_agent_first(client, ollama, "attention")
+    standalone = "What are the limitations of attention?"
+    ollama.writes_next(standalone, IN_SCOPE, UNSUITABLE, rephrased("speech recognition"), SUITABLE)
+
+    response = await client.post(ASK_AGENTIC, json={"query": "And its limitations?", **continuing(first), **BY_WORDS_ALONE})
+
+    # As written, its pronoun would make it look out of scope, and its words match none of the Papers'.
+    _, scope, first_grade, rephrase, second_grade, _ = ollama.chat_requests[3:]
+    assert f"User Query: {standalone}\n" in scope["messages"][0]["content"]
+    assert [f"User Question: {standalone}\n" in grade["messages"][0]["content"] for grade in (first_grade, second_grade)] == [
+        True
+    ] * 2
+    assert f"Here is the initial question:\n{standalone}\n" in rephrase["messages"][0]["content"]
+    searches = [step for step in response.json()["reasoning_steps"] if step["step"] == "search"]
+    assert [(search["query"], search["chunks"]) for search in searches] == [(standalone, 1), ("speech recognition", 1)]
+
+
+async def test_a_follow_up_is_rewritten_and_answered_with_the_conversations_last_10_questions_and_answers(
+    client: AsyncClient, database: BaseDatabase, ollama: FakeOllama
+) -> None:
+    await hold_two_papers(database)
+    ollama.writes("Answer 1")
+    first = (await client.post(ASK, json={"query": "Attention 1?"})).json()
+    for number in range(2, 12):
+        ollama.writes(f"Answer {number}")
+        await client.post(ASK, json={"query": f"Attention {number}?", **continuing(first)})
+    ollama.writes_next("What is attention?", IN_SCOPE, SUITABLE)
+
+    await client.post(ASK_AGENTIC, json={"query": "Attention 12?", **continuing(first), **BY_WORDS_ALONE})
+
+    rewrite, _, _, written = ollama.chat_requests[-4:]
+    # From the second Answer to the eleventh, without the first, each after its question as written, as /ask's.
+    history = [
+        message
+        for number in range(2, 12)
+        for message in ({"role": "user", "content": f"Attention {number}?"}, {"role": "assistant", "content": f"Answer {number}"})
+    ]
+    _, *rewritten_with, _ = rewrite["messages"]
+    system, *written_with, last = written["messages"]
+    assert (rewritten_with, written_with) == (history, history)
+    # /ask's prompt, whose last message holds the Chunks, then the question as written, as /ask's.
+    assert (system["content"], last["role"]) == (SYSTEM_PROMPT, "user")
+    assert "### Question:\nAttention 12?\n\n" in last["content"]
+
+
+async def test_a_follow_ups_standalone_question_is_its_first_step_and_its_search_query_returned_and_saved(
+    client: AsyncClient, database: BaseDatabase, ollama: FakeOllama
+) -> None:
+    await hold_two_papers(database)
+    first = await ask_the_agent_first(client, ollama, "attention")
+    ollama.writes_next("What does attention cost?", IN_SCOPE, SUITABLE)
+
+    response = await client.post(ASK_AGENTIC, json={"query": "What does it cost?", **continuing(first), **BY_WORDS_ALONE})
+
+    steps = [
+        # For a follow-up alone: the first question's steps begin with its scope judgement.
+        {"step": "standalone", "question": "What does attention cost?"},
+        {"step": "scope", "score": 82, "in_scope": True},
+        {"step": "search", "attempt": 1, "query": "What does attention cost?", "chunks": 1},
+        {"step": "grade", "relevant": True, "reasoning": "The Chunks explain it."},
+    ]
+    answer = response.json()
+    assert (answer["query"], answer["search_query"], answer["reasoning_steps"]) == (
+        "What does it cost?",
+        "What does attention cost?",
+        steps,
+    )
+    _, saved = await opened_answers(client, first["conversation_id"])
+    assert (saved["question"], saved["search_query"], saved["reasoning_steps"]) == (
+        "What does it cost?",
+        "What does attention cost?",
+        steps,
+    )
+
+
+async def test_an_out_of_scope_follow_ups_refusal_quotes_its_standalone_question(
+    client: AsyncClient, database: BaseDatabase, ollama: FakeOllama
+) -> None:
+    await hold_two_papers(database)
+    first = await ask_the_agent_first(client, ollama, "attention")
+    ollama.writes_next("How is attention used to bake bread?", OUT_OF_SCOPE)
+
+    response = await client.post(ASK_AGENTIC, json={"query": "And to bake bread?", **continuing(first)})
+
+    answer = response.json()
+    assert (answer["answer"], answer["search_query"], answer["retrieval_attempts"]) == (
+        out_of_scope_answer("How is attention used to bake bread?"),
+        "How is attention used to bake bread?",
+        0,
+    )
+
+
+@pytest.mark.parametrize(
+    ("rewrite", "as_structured_output"),
+    [("", True), (" \n", True), ('{"question": "What does attention', False)],
+    ids=["empty", "blank", "cut off before its json closes"],
+)
+async def test_a_follow_up_whose_rewrite_holds_no_question_is_judged_and_searched_as_written_as_ask_searches_it(
+    rewrite: str, as_structured_output: bool, client: AsyncClient, database: BaseDatabase, ollama: FakeOllama
+) -> None:
+    await hold_two_papers(database)
+    first = await ask_the_agent_first(client, ollama, "attention")
+    ollama.writes_next(rewrite, as_structured_output=as_structured_output)
+    ollama.writes_next(IN_SCOPE, SUITABLE)
+
+    response = await client.post(ASK_AGENTIC, json={"query": "attention cost", **continuing(first), **BY_WORDS_ALONE})
+
+    answer = response.json()
+    assert (answer["search_query"], answer["reasoning_steps"][0], answer["reasoning_steps"][2]["query"]) == (
+        "attention cost",
+        {"step": "standalone", "question": "attention cost"},
+        "attention cost",
+    )
+    scope = ollama.chat_requests[4]
+    assert "User Query: attention cost\n" in scope["messages"][0]["content"]
+
+
+async def test_a_conversation_started_through_ask_continues_through_the_agent_each_answer_saying_whether_the_agent_wrote_it(
+    client: AsyncClient, database: BaseDatabase, ollama: FakeOllama
+) -> None:
+    await hold_two_papers(database)
+    ollama.writes("Attention weighs words [arXiv:2411.00001].")
+    first = (await client.post(ASK, json={"query": "What is attention?", **BY_WORDS_ALONE})).json()
+    ollama.writes_next("What does attention cost?", IN_SCOPE, SUITABLE)
+
+    response = await client.post(ASK_AGENTIC, json={"query": "What does it cost?", **continuing(first), **BY_WORDS_ALONE})
+
+    # Rewritten and answered with /ask's question and Answer.
+    asks_answer = [
+        {"role": "user", "content": "What is attention?"},
+        {"role": "assistant", "content": "Attention weighs words [arXiv:2411.00001]."},
+    ]
+    rewrite, _, _, written = ollama.chat_requests[1:]
+    assert (rewrite["messages"][1:-1], written["messages"][1:-1]) == (asks_answer, asks_answer)
+    agents = response.json()
+    asks, saved = await opened_answers(client, first["conversation_id"])
+    assert (agents["conversation_id"], asks["agentic"], asks["reasoning_steps"]) == (first["conversation_id"], False, None)
+    assert (saved["agentic"], saved["reasoning_steps"]) == (True, agents["reasoning_steps"])
+
+
+@pytest.mark.parametrize(
+    ("judgements", "refusal"),
+    [
+        ((OUT_OF_SCOPE,), out_of_scope_answer("photosynthesis")),
+        ((IN_SCOPE, rephrased("photosynthesis in plants")), NO_RELEVANT_PAPERS_ANSWER),
+    ],
+    ids=["out of scope", "no relevant papers"],
+)
+async def test_a_refusal_enters_the_history_a_later_follow_up_is_rewritten_and_answered_with(
+    judgements: tuple[dict[str, Any], ...],
+    refusal: str,
+    client: AsyncClient,
+    database: BaseDatabase,
+    ollama: FakeOllama,
+) -> None:
+    await hold_two_papers(database)
+    ollama.writes_next(*judgements)
+    first = (await client.post(ASK_AGENTIC, json={"query": "photosynthesis", **BY_WORDS_ALONE})).json()
+    asked = len(ollama.chat_requests)
+    ollama.writes_next("What is attention?", IN_SCOPE, SUITABLE)
+
+    await client.post(ASK_AGENTIC, json={"query": "And attention?", **continuing(first), **BY_WORDS_ALONE})
+
+    rewrite, *_, written = ollama.chat_requests[asked:]
+    refused = [{"role": "user", "content": "photosynthesis"}, {"role": "assistant", "content": refusal}]
+    assert (rewrite["messages"][1:-1], written["messages"][1:-1]) == (refused, refused)
+
+
+@pytest.mark.parametrize("failure", list(OllamaFailure), ids=lambda failure: failure.value)
+async def test_a_follow_up_answers_503_and_saves_nothing_when_ollama_fails_its_rewrite(
+    failure: OllamaFailure, client: AsyncClient, database: BaseDatabase, ollama: FakeOllama
+) -> None:
+    await hold_two_papers(database)
+    first = await ask_the_agent_first(client, ollama, "attention")
+    # Ollama fails the rewrite alone, and would then judge the follow-up in scope and its Chunks suitable.
+    ollama.fails_next(failure)
+    ollama.writes_next(IN_SCOPE, SUITABLE)
+
+    response = await client.post(ASK_AGENTIC, json={"query": "What does it cost?", **continuing(first), **BY_WORDS_ALONE})
+
+    # The rewrite was the last request, after the first question's three. Ollama down refuses it before it arrives.
+    arrived = 3 + (failure is not OllamaFailure.DOWN)
+    assert (response.status_code, response.json(), len(ollama.chat_requests)) == (503, LLM_UNAVAILABLE, arrived)
+    assert len(await opened_answers(client, first["conversation_id"])) == 1
+
+
+async def test_a_follow_up_answers_422_naming_a_model_ollama_does_not_have_from_its_rewrite_and_saves_nothing(
+    client: AsyncClient, database: BaseDatabase, ollama: FakeOllama
+) -> None:
+    await hold_two_papers(database)
+    first = await ask_the_agent_first(client, ollama, "attention")
+    ollama.lacks("llama3.2:3b")
+
+    response = await client.post(ASK_AGENTIC, json={"query": "What does it cost?", "model": "llama3.2:3b", **continuing(first)})
+
+    # The rewrite, the first request for the model, was the last.
+    [rewrite] = ollama.chat_requests[3:]
+    assert (response.status_code, response.json(), rewrite["model"]) == (
+        422,
+        {"detail": "Ollama does not have the model 'llama3.2:3b'"},
+        "llama3.2:3b",
+    )
+    assert len(await opened_answers(client, first["conversation_id"])) == 1

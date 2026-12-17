@@ -105,6 +105,16 @@ class AskResponse(AnswerResponse):
 
 # Not in the course, whose reasoning_steps are strings that lose each step's details, and always end with "Generated
 # answer from context", even for a refusal (README.md). The same steps are saved with the agent's Answer.
+class StandaloneStep(BaseModel):
+    """
+    A follow-up's Standalone question, which the agent judges, searches for and rephrases, a step not in the course, which
+    answers each question on its own (README.md).
+    """
+
+    step: Literal["standalone"] = "standalone"
+    question: str
+
+
 class ScopeStep(BaseModel):
     """The scope judgement: the question's score, from 0 to 100, and whether it is in scope, at 60 or more."""
 
@@ -137,7 +147,7 @@ class RephraseStep(BaseModel):
     question: str
 
 
-ReasoningStep = Annotated[ScopeStep | SearchStep | GradeStep | RephraseStep, Field(discriminator="step")]
+ReasoningStep = Annotated[StandaloneStep | ScopeStep | SearchStep | GradeStep | RephraseStep, Field(discriminator="step")]
 
 
 # Unlike /ask's, its search_mode is null when no Search ran, as for an Out-of-scope question.
