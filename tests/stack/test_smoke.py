@@ -60,7 +60,7 @@ def connect(user: str, password: str, database: str) -> None:
     psycopg2.connect(host="localhost", port=5432, user=user, password=password, dbname=database).close()
 
 
-# The Langfuse v3 server and the services the course's Week 7 adds for it (ADR 0007).
+# Langfuse's v4 server and the services the course's Week 7 adds for its v3 server (ADRs 0007 and 0009).
 LANGFUSE_SERVICES = {"langfuse", "langfuse-worker", "clickhouse", "langfuse-postgres", "langfuse-redis", "langfuse-minio"}
 
 
@@ -283,38 +283,45 @@ def test_the_real_question_asked_again_gets_its_answer_word_for_word_from_the_ca
     assert {**answer_again, "conversation_id": None} == {**real_answer, "conversation_id": None}
 
 
-def roots(trace: dict) -> list[dict]:
-    """The trace's root spans, the observations without a parent: its one root once Langfuse holds it, none until then."""
-    return [observation for observation in trace["observations"] if observation["parentObservationId"] is None]
+def observations(**filters: str | bool) -> list[dict]:
+    """
+    The observations Langfuse holds that match the filters, with their input, output, metadata, model and usage, read with
+    the project's keys through the v4 server's observations' endpoint, as it answers 404 to /api/public/traces, following
+    its cursor through every page, any of which may be empty while a cursor follows.
+    """
+    keys = (ENV["LANGFUSE__PUBLIC_KEY"], ENV["LANGFUSE__SECRET_KEY"])
+    query: dict[str, str | bool | int] = {"fields": "core,basic,io,metadata,model,usage", "limit": 100, **filters}
+    found: list[dict] = []
+    with httpx.Client(base_url=LANGFUSE_URL, auth=keys, timeout=10) as langfuse:
+        while True:
+            page = langfuse.get("/api/public/v2/observations", params=query)
+            assert page.status_code == 200, page.text
+            found += page.json()["data"]
+            cursor = page.json()["meta"].get("cursor")
+            if not cursor:
+                return found
+            query["cursor"] = cursor
 
 
-def root_of(trace: dict) -> dict:
-    """The trace's root span, which Langfuse holds."""
-    [root] = roots(trace)
+def root_of(trace: list[dict]) -> dict:
+    """The trace's root span, the one of its observations without a parent, which holds its session and its output."""
+    [root] = [observation for observation in trace if observation["parentObservationId"] is None]
     return root
 
 
-def traced_question(answer: dict) -> dict | None:
+def traced_question(answer: dict) -> list[dict] | None:
     """
-    The trace of the question that got the Answer, in its Conversation's session, read through Langfuse's public API with
-    the project's keys, with its observations, once Langfuse holds its root span, which ends with the question, its
-    metadata saying whether it was a hit. None until then.
+    The observations of the trace of the question that got the Answer, read by its trace id, once Langfuse holds its root
+    span, in its Conversation's session, which ends with the question as its input and its metadata saying whether it was
+    a hit. None until then. The v4 server returns each input and output as the text the SDK sent, JSON for a dictionary.
     """
-    keys = (ENV["LANGFUSE__PUBLIC_KEY"], ENV["LANGFUSE__SECRET_KEY"])
-    listed = httpx.get(
-        f"{LANGFUSE_URL}/api/public/traces", params={"sessionId": answer["conversation_id"]}, auth=keys, timeout=10
-    )
-    assert listed.status_code == 200, listed.text
-    for trace in listed.json()["data"]:
-        whole = httpx.get(f"{LANGFUSE_URL}/api/public/traces/{trace['id']}", auth=keys, timeout=10)
-        assert whole.status_code == 200, whole.text
-        traced: dict = whole.json()
-        if any(root["input"] == {"query": answer["query"]} and "cache_hit" in (root["metadata"] or {}) for root in roots(traced)):
-            return traced
+    for root in observations(sessionId=answer["conversation_id"], isRootObservation=True):
+        if json.loads(root["input"]) == {"query": answer["query"]} and "cache_hit" in (root["metadata"] or {}):
+            return observations(traceId=root["traceId"])
     return None
 
 
-def traced_questions(*answers: dict) -> list[dict]:
+def traced_questions(*answers: dict) -> list[list[dict]]:
     """The traces of the questions that got the Answers, as traced_question reads them, once Langfuse holds them all."""
     # The API's SDK sends them within a second, and Langfuse's worker writes them within seconds more.
     for _ in range(30):
@@ -332,19 +339,21 @@ def test_the_real_question_and_its_hit_are_traced_in_langfuse_each_in_its_conver
 ) -> None:
     written, hit = traced_questions(real_answer, answer_again)
 
-    # Whether the Answer came from the cache, with the Answer, on the trace's root span.
-    assert (written["sessionId"], written["userId"], root_of(written)["metadata"]["cache_hit"]) == (
+    written_root, hit_root = root_of(written), root_of(hit)
+    # Whether the Answer came from the cache, with the Answer, on the trace's root span, which carries its session and no
+    # user, which the v4 server reports as an empty one.
+    assert (written_root["sessionId"], written_root["userId"], written_root["metadata"]["cache_hit"]) == (
         real_answer["conversation_id"],
-        None,
+        "",
         False,
     )
-    assert (hit["sessionId"], root_of(hit)["metadata"]["cache_hit"], root_of(hit)["output"]["answer"]) == (
+    assert (hit_root["sessionId"], hit_root["metadata"]["cache_hit"], json.loads(hit_root["output"])["answer"]) == (
         answer_again["conversation_id"],
         True,
         real_answer["answer"],
     )
-    # Langfuse read the tokens the native Ollama counted for the Answer, which the API sends as the SDK v4's usage details.
-    [generation] = [observation for observation in written["observations"] if observation["name"] == "llm_generation"]
+    # Langfuse read the tokens the native Ollama counted for the Answer, which the API sends as the SDK's usage details.
+    [generation] = [observation for observation in written if observation["name"] == "llm_generation"]
     assert generation["usageDetails"]["input"] > 0, generation
     assert generation["usageDetails"]["output"] > 0, generation
 
@@ -390,13 +399,13 @@ def test_the_real_follow_up_and_hit_through_stream_are_traced_in_langfuse_each_i
     )
 
     follow_up_root, hit_root = root_of(follow_up), root_of(hit)
-    assert (follow_up_root["metadata"]["cache_hit"], hit_root["metadata"]["cache_hit"], hit_root["output"]["answer"]) == (
-        False,
-        True,
-        real_answer["answer"],
-    )
+    assert (
+        follow_up_root["metadata"]["cache_hit"],
+        hit_root["metadata"]["cache_hit"],
+        json.loads(hit_root["output"])["answer"],
+    ) == (False, True, real_answer["answer"])
     # With the text streamed, and the tokens the native Ollama counted, which the last piece of its stream carries.
-    [generation] = [observation for observation in follow_up["observations"] if observation["name"] == "llm_generation"]
+    [generation] = [observation for observation in follow_up if observation["name"] == "llm_generation"]
     assert generation["output"] == streamed_follow_up[-1]["answer"], generation
     assert generation["usageDetails"]["input"] > 0, generation
     assert generation["usageDetails"]["output"] > 0, generation
@@ -779,6 +788,28 @@ def test_dashboards_requires_a_login() -> None:
 
 
 LANGFUSE_URL = "http://127.0.0.1:3001"
+
+
+def image_tag(service: str) -> str:
+    """The tag of the image compose.yml runs the service from."""
+    image: str = json.loads(compose("config", "--format", "json").stdout)["services"][service]["image"]
+    return image.rsplit(":", 1)[1]
+
+
+def test_langfuse_runs_the_exact_v4_release_compose_pins_on_clickhouse_26_3() -> None:
+    web, worker = image_tag("langfuse"), image_tag("langfuse-worker")
+
+    health = httpx.get(f"{LANGFUSE_URL}/api/public/health", timeout=10)
+    clickhouse = compose("exec", "-T", "clickhouse", "clickhouse-client", "--query", "SELECT version()").stdout.strip()
+
+    # An exact release that the worker shares, as Langfuse's :3 tags once served a v4 build whose migrations destroyed data.
+    assert re.fullmatch(r"4\.\d+\.\d+", web), web
+    assert worker == web
+    # Which the web runs, as it reports.
+    assert health.status_code == 200, health.text
+    assert health.json()["version"] == web
+    # As the v4 server needs 25.12 or later.
+    assert clickhouse.startswith("26.3."), clickhouse
 
 
 def test_langfuse_refuses_a_sign_up() -> None:

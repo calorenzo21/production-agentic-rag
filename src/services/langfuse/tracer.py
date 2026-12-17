@@ -16,13 +16,17 @@ logger = logging.getLogger(__name__)
 
 
 def _settings(request: AskRequest) -> dict[str, Any]:
-    """The settings a question asks for its Answer with, which the cache's key holds with the question."""
-    return {
+    """
+    The settings a question asks for its Answer with, which the cache's key holds with the question, but those it leaves
+    as None, such as the Categories for every Category, which the SDK would drop from the trace's metadata with a warning.
+    """
+    settings = {
         "model": request.model,
         "top_k": request.top_k,
         "use_hybrid": request.use_hybrid,
         "categories": request.categories,
     }
+    return {name: value for name, value in settings.items() if value is not None}
 
 
 class RAGTracer:

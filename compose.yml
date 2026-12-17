@@ -34,7 +34,8 @@ x-app-environment: &app-environment
   OLLAMA_NUM_CTX: ${OLLAMA_NUM_CTX:-16384}
   OLLAMA_HISTORY_ANSWERS: ${OLLAMA_HISTORY_ANSWERS:-10}
 
-# Settings Langfuse's web and worker share, as the course's Week 7 gives them, with the secrets make setup generates.
+# Settings Langfuse's web and worker share, as the course's Week 7 gives them, with the secrets make setup generates. With
+# no migration setting, the v4 server writes in its default mode, events_only (ADR 0009).
 x-langfuse-environment: &langfuse-environment
   NEXTAUTH_URL: http://127.0.0.1:3001
   DATABASE_URL: postgresql://langfuse:${LANGFUSE_POSTGRES_PASSWORD:?run make setup}@langfuse-postgres:5432/langfuse
@@ -302,9 +303,11 @@ services:
     networks:
       - rag-network
 
-  # Langfuse v3, with the services the course's Week 7 adds for it, in place of Week 6's Langfuse v2 (ADR 0007).
+  # Langfuse's v4 server, with the services the course's Week 7 adds for its v3 server, in place of Week 6's Langfuse v2
+  # (ADRs 0007 and 0009). The web and the worker share an exact tag, as Langfuse's :3 tags once served a v4 build whose
+  # migrations destroyed data. README.md says how to move it.
   langfuse:
-    image: docker.io/langfuse/langfuse:3
+    image: docker.io/langfuse/langfuse:4.99.0
     container_name: rag-langfuse
     restart: unless-stopped
     depends_on: &langfuse-depends-on
@@ -335,8 +338,9 @@ services:
       LANGFUSE_INIT_USER_NAME: Admin User
       LANGFUSE_INIT_USER_PASSWORD: ${LANGFUSE_ADMIN_PASSWORD:?run make setup}
     healthcheck:
-      # The image has no curl, and Next.js listens on the container's hostname rather than on localhost.
-      test: ["CMD-SHELL", "wget --quiet --output-document=/dev/null http://$$(hostname):3000/api/public/health"]
+      # The image has wget, but neither curl nor hostname, and Next.js listens on the container's host name, which Docker
+      # sets as HOSTNAME, rather than on localhost.
+      test: ["CMD-SHELL", "wget --quiet --output-document=/dev/null http://$$HOSTNAME:3000/api/public/health"]
       interval: 30s
       timeout: 10s
       retries: 5
@@ -345,7 +349,7 @@ services:
       - rag-network
 
   langfuse-worker:
-    image: docker.io/langfuse/langfuse-worker:3
+    image: docker.io/langfuse/langfuse-worker:4.99.0
     container_name: rag-langfuse-worker
     restart: unless-stopped
     depends_on: *langfuse-depends-on
@@ -354,7 +358,8 @@ services:
     environment:
       <<: *langfuse-environment
     healthcheck:
-      test: ["CMD-SHELL", "wget --quiet --output-document=/dev/null http://$$(hostname):3030/api/health"]
+      # As the web's: the image has neither curl nor hostname.
+      test: ["CMD-SHELL", "wget --quiet --output-document=/dev/null http://$$HOSTNAME:3030/api/health"]
       interval: 30s
       timeout: 10s
       retries: 5
@@ -362,8 +367,9 @@ services:
     networks:
       - rag-network
 
+  # 26.3, as the v4 server needs 25.12 or later.
   clickhouse:
-    image: clickhouse/clickhouse-server:24.8-alpine
+    image: clickhouse/clickhouse-server:26.3-alpine
     container_name: rag-clickhouse
     environment:
       CLICKHOUSE_DB: langfuse
@@ -371,7 +377,7 @@ services:
       CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
       CLICKHOUSE_PASSWORD: ${LANGFUSE_CLICKHOUSE_PASSWORD:?run make setup}
     volumes:
-      - clickhouse_data:/var/lib/clickhouse
+      - langfuse_v4_clickhouse_data:/var/lib/clickhouse
     healthcheck:
       # clickhouse-client logs in as CLICKHOUSE_USER with CLICKHOUSE_PASSWORD, from the environment.
       test: ["CMD", "clickhouse-client", "--query", "SELECT 1"]
@@ -394,7 +400,7 @@ services:
       - TZ=UTC
       - PGTZ=UTC
     volumes:
-      - langfuse_v3_postgres_data:/var/lib/postgresql/data
+      - langfuse_v4_postgres_data:/var/lib/postgresql/data
     healthcheck:
       # TCP on purpose: the temporary server used during first-time setup only listens on a socket.
       test: ["CMD-SHELL", "pg_isready --host=127.0.0.1 --username=langfuse --dbname=langfuse"]
@@ -409,7 +415,8 @@ services:
     image: docker.io/redis:7
     container_name: rag-langfuse-redis
     restart: unless-stopped
-    command: --requirepass ${LANGFUSE_REDIS_PASSWORD:?run make setup}
+    # Evicting nothing, as the v4 server requires, set as Langfuse's own Compose file sets it, though it is Redis's default.
+    command: --requirepass ${LANGFUSE_REDIS_PASSWORD:?run make setup} --maxmemory-policy noeviction
     environment:
       # For the health check's redis-cli, as Redis answers a ping without it, but with an error.
       REDISCLI_AUTH: ${LANGFUSE_REDIS_PASSWORD:?run make setup}
@@ -436,7 +443,7 @@ services:
     ports:
       - "127.0.0.1:9090:9000"
     volumes:
-      - langfuse_v3_minio_data:/data
+      - langfuse_v4_minio_data:/data
     healthcheck:
       test: ["CMD", "mc", "ready", "local"]
       interval: 5s
@@ -451,9 +458,11 @@ volumes:
   opensearch_data:
   airflow_logs:
   redis_data:
-  clickhouse_data:
-  langfuse_v3_postgres_data:
-  langfuse_v3_minio_data:
+  # New and empty for the v4 server, as the v3 server's data is not migrated (ADR 0009). README.md says how to remove the
+  # v3 server's volumes.
+  langfuse_v4_clickhouse_data:
+  langfuse_v4_postgres_data:
+  langfuse_v4_minio_data:
 
 networks:
   rag-network:

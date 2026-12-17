@@ -36,9 +36,9 @@ BOTH_ENDPOINTS = pytest.mark.parametrize("endpoint", [ASK, STREAM], ids=["ask", 
 
 # Settings other than the defaults, as a question asks for them, so that a trace's metadata shows the ones asked for.
 SETTINGS = {"model": "llama3.2:3b", "top_k": 5, "categories": ["cs.AI"]}
-# The same, as a trace's metadata holds them, with use_hybrid, which the question leaves as it is by default. As strings,
-# which the SDK turns each value into.
-SETTINGS_METADATA = {"model": "llama3.2:3b", "top_k": "5", "use_hybrid": "True", "categories": "['cs.AI']"}
+# The same, as a trace's metadata holds them, with use_hybrid, which the question leaves as it is by default. Each as the
+# JSON value it was, which the SDK encodes it as and Langfuse decodes.
+SETTINGS_METADATA = {"model": "llama3.2:3b", "top_k": 5, "use_hybrid": True, "categories": ["cs.AI"]}
 
 StartedAPI = Callable[[], AbstractAsyncContextManager[AsyncClient]]
 
@@ -138,6 +138,20 @@ async def test_a_written_answer_is_its_traces_output_with_the_settings_asked_for
     # The settings asked for, set as the trace begins, in its metadata, which every span of it carries, those /stream
     # starts once it is open included.
     assert [span.trace_metadata for span in trace.spans] == [SETTINGS_METADATA] * len(trace.spans)
+
+
+async def test_a_question_without_categories_carries_the_other_settings_alone_and_langfuse_warns_of_nothing(
+    started_api: StartedAPI, database: BaseDatabase, tracing: FakeLangfuse, caplog: pytest.LogCaptureFixture
+) -> None:
+    async with started_api() as client:
+        await hold_and_index(database, paper("2411.00001", title="Attention in transformers"))
+        await response_to(client, ASK, {"query": "What is attention?", "model": "llama3.2:3b", "top_k": 5})
+
+    [trace] = tracing.traces
+    # None, for every Category, which the SDK would drop from the metadata with a warning.
+    assert trace.metadata == {"model": "llama3.2:3b", "top_k": 5, "use_hybrid": True}
+    warnings = [record.getMessage() for record in caplog.records if record.name.startswith("langfuse")]
+    assert warnings == []
 
 
 def steps(trace: Trace) -> list[tuple[str | None, str]]:
