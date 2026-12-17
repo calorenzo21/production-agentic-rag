@@ -26,6 +26,11 @@ class RequestTrace:
     root: LangfuseSpan
     context: Context
 
+    @property
+    def id(self) -> str:
+        """The trace's id, its root span's trace id, 32 hexadecimal characters, which /ask-agentic returns."""
+        return self.root.trace_id
+
 
 @contextmanager
 def _in_context_of(trace: RequestTrace) -> Iterator[None]:
@@ -81,13 +86,15 @@ class LangfuseTracer:
         else:
             logger.info("Langfuse tracing disabled or missing credentials")
 
-    # Unlike the course's, the trace has no user (README.md).
+    # Unlike the course's, the trace has no user, and the agent's questions are traced by the same tracer, where the
+    # course's agent calls methods the rewritten tracing client does not have (README.md).
     @contextmanager
     def trace_rag_request(
         self,
         query: str,
         session_id: str | None = None,
         metadata: dict[str, Any] | None = None,
+        name: str = "rag_request",
     ) -> Iterator[RequestTrace | None]:
         """
         Context manager for tracing a RAG request.
@@ -95,6 +102,7 @@ class LangfuseTracer:
         :param query: The user's query
         :param session_id: Optional session identifier
         :param metadata: Additional metadata to attach to the trace, which every span of it carries
+        :param name: The trace's name, its root span's: rag_request for /ask and /stream, agentic_rag_request for the agent
         :returns: Trace if Langfuse is enabled, None otherwise
         """
         if not self.client:
@@ -109,7 +117,7 @@ class LangfuseTracer:
             # whose context every other span of the trace starts in, as Langfuse copies nothing from a trace to its spans.
             # No span is made current, as one held across a stream's yield logs a detach error (README.md).
             with propagate_attributes(session_id=session_id, metadata=metadata):
-                root = self.client.start_observation(name="rag_request", input={"query": query})
+                root = self.client.start_observation(name=name, input={"query": query})
                 trace: RequestTrace | None = RequestTrace(root=root, context=otel_context.get_current())
         except Exception as e:
             logger.error(f"Error creating Langfuse trace: {e}")

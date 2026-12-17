@@ -144,7 +144,7 @@ async def test_an_in_scope_question_whose_first_chunks_suit_it_is_answered_from_
             {"step": "grade", "relevant": True, "reasoning": "The Chunks explain it."},
         ],
         "retrieval_attempts": 1,
-        # The agent is not traced yet.
+        # As tracing is off.
         "trace_id": None,
     }
     # The scope judgement, the judgement of the Chunks, then the Answer.
