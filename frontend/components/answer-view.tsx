@@ -4,8 +4,9 @@ import { CopyButton } from "./copy-button";
 import { CuratorAvatar } from "./curator-avatar";
 import { ResearcherAvatar } from "./researcher-avatar";
 import { SourceList } from "./source-list";
+import { StepList } from "./step-list";
 
-/** An Answer under the question it replies to, with its Sources. */
+/** An Answer under the question it replies to, with the agent's steps above it, and its Sources. */
 export function AnswerView({ answer }: { answer: Answer }) {
   return (
     <>
@@ -29,6 +30,9 @@ export function AnswerView({ answer }: { answer: Answer }) {
       >
         <CuratorAvatar />
         <div className="max-w-[46rem] min-w-0 flex-1">
+          {answer.steps && answer.steps.length > 0 && (
+            <StepList steps={answer.steps} answerBegun={answer.text !== ""} />
+          )}
           <div className="w-fit max-w-full space-y-3 rounded-3xl rounded-tl-md bg-bubble px-6 py-4 leading-relaxed text-white/85">
             {answer.text ? (
               <AnswerText text={answer.text} sources={answer.sources} />

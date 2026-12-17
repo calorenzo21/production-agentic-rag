@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState } from "react";
 import {
   type Question,
+  type ReasoningStep,
   type SavedAnswer,
   type Source,
   getConversation,
@@ -21,6 +22,8 @@ export type Answer = {
   text: string;
   /** The Papers it was written from, best first, which come before its text. */
   sources: Source[];
+  /** The steps the agent took, as they arrive before its Sources, or none when it was written without the agent. */
+  steps?: ReasoningStep[];
 } & (
   | { state: "writing" | "done" | "stopped" }
   /** Failed before it was complete, with the API's fixed message when the API told why. */
@@ -31,7 +34,8 @@ export type Answer = {
 const incomplete = "The Answer could not be completed.";
 
 /**
- * The Conversation the researcher is in, with its Answers, each written as /stream delivers it.
+ * The Conversation the researcher is in, with its Answers, each written as /stream delivers it, or /stream-agentic with
+ * the agent's steps before it.
  *
  * @param onChange called when the Conversations the API holds have changed: once an Answer is complete, which the API
  *   saved before saying so, or once the Conversation turns out to have been deleted elsewhere
@@ -64,7 +68,8 @@ export function useConversation(onChange: () => void) {
     setConversationId(id);
   }
 
-  async function ask(question: Question) {
+  /** Ask the question in the Conversation, answered by the agent or not. */
+  async function ask(question: Question, withAgent: boolean) {
     const id = numbered.current++;
     const controller = new AbortController();
     request.current = controller;
@@ -83,6 +88,7 @@ export function useConversation(onChange: () => void) {
     try {
       for await (const event of streamAnswer(
         { ...question, conversation_id: conversationId },
+        withAgent,
         controller.signal,
       )) {
         // An event read before the request was cancelled, as when the researcher left the Conversation, is not shown.
@@ -91,7 +97,12 @@ export function useConversation(onChange: () => void) {
           placedIn = event.conversation_id;
           update((answer) => ({ ...answer, searchQuery: event.search_query }));
         }
-        if ("chunk" in event) {
+        if ("step" in event) {
+          update((answer) => ({
+            ...answer,
+            steps: [...(answer.steps ?? []), event],
+          }));
+        } else if ("chunk" in event) {
           update((answer) => ({ ...answer, text: answer.text + event.chunk }));
         } else if ("done" in event) {
           update((answer) => ({
@@ -181,6 +192,7 @@ export function useConversation(onChange: () => void) {
       searchQuery: answer.search_query,
       text: answer.text,
       sources: answer.sources,
+      steps: answer.reasoning_steps ?? undefined,
       state: "done",
     }));
     // Before any the researcher asked for while it opened.

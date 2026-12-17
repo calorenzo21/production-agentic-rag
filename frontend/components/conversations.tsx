@@ -42,9 +42,9 @@ export function Conversations() {
         writing={conversation.writing}
         pane={pane}
         onScroll={onScroll}
-        onAsk={(question) => {
+        onAsk={(question, withAgent) => {
           follow();
-          conversation.ask(question);
+          conversation.ask(question, withAgent);
         }}
         onStop={conversation.stop}
       />
