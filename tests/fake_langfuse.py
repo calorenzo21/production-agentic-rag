@@ -1,10 +1,11 @@
 """
-Langfuse faked at its edges for the Langfuse SDK v4, which the API tests reach through the API's tracer: its OTLP
+Langfuse faked at its edges for the Langfuse SDK v5, which the API tests reach through the API's tracer: its OTLP
 endpoint, on a local socket, which the SDK sends spans to through requests, and its public API, through the HTTP transport
-the tracer's factory takes, which the SDK checks the keys with.
+the tracer's factory takes, which the SDK checks the keys and sends scores with.
 """
 
 import base64
+import gzip
 import json
 import secrets
 import threading
@@ -28,7 +29,8 @@ PROJECT = {
 }
 # Where the SDK sends spans, under the base_url it is given.
 OTLP_PATH = "/api/public/otel/v1/traces"
-# The prefixes of the attributes that hold an observation's metadata, and its trace's, each key in an attribute of its own.
+# The prefixes of the attributes that hold an observation's metadata, and its trace's, each key in an attribute of its own,
+# its value encoded as JSON.
 OBSERVATION_METADATA = "langfuse.observation.metadata."
 TRACE_METADATA = "langfuse.trace.metadata."
 
@@ -144,6 +146,9 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        # The SDK v5 compresses each export with gzip.
+        if self.headers.get("Content-Encoding") == "gzip":
+            body = gzip.decompress(body)
         status = self.server.fake._export(self.path, self.headers.get("Authorization"), body)
         if status is None:
             # Never answered: the connection closes once the fake stops.
@@ -162,12 +167,12 @@ class _Handler(BaseHTTPRequestHandler):
 
 class FakeLangfuse:
     """
-    Langfuse, as the Langfuse v3 server serves the SDK v4. It holds one project, with its keys. Its OTLP endpoint listens on
-    a free port of 127.0.0.1, where the tracer's base_url points, and records the spans of each export it receives, which
-    the SDK sends through requests, which cannot use an httpx transport. Its public API is served through the transport
-    the tracer's factory takes, and lists the project through /api/public/projects, which the SDK's check of the keys asks
-    for. It refuses any other keys, as the real one does, and fails every request, or answers it late, once the test says
-    so.
+    Langfuse, as the Langfuse v4 server serves the SDK v5. It holds one project, with its keys. Its OTLP endpoint listens on
+    a free port of 127.0.0.1, where the tracer's base_url points, and records the spans of each export it receives,
+    compressed with gzip, which the SDK sends through requests, which cannot use an httpx transport. Its public API is
+    served through the transport the tracer's factory takes: it lists the project through /api/public/projects, which the
+    SDK's check of the keys asks for, and records the scores the SDK sends to /api/public/scores. It refuses any other keys,
+    as the real one does, and fails every request, or answers it late, once the test says so.
     """
 
     def __init__(self) -> None:
@@ -179,6 +184,7 @@ class FakeLangfuse:
         # How long it takes to answer each request, in seconds.
         self.delay = 0.0
         self._spans: list[tuple[str, Observation]] = []
+        self._scores: list[dict[str, Any]] = []
         self._lock = threading.Lock()
         # Set once the fake stops, which releases the requests it holds without an answer.
         self._stopped = threading.Event()
@@ -212,6 +218,12 @@ class FakeLangfuse:
             others = sorted((observation for observation in observations if observation.parent_id), key=lambda o: o.start)
             traces.append(Trace(id=trace_id, root=roots[0], observations=others))
         return sorted(traces, key=lambda trace: trace.root.start)
+
+    @property
+    def scores(self) -> list[dict[str, Any]]:
+        """The scores received, each as the SDK sent it, by the API's names for its fields, such as traceId."""
+        with self._lock:
+            return list(self._scores)
 
     def keeps_failing(self, failure: Failure) -> None:
         """Fail every request from now on."""
@@ -279,6 +291,11 @@ class FakeLangfuse:
             return httpx.Response(401, json={"message": "Invalid credentials"})
         if (request.method, request.url.path) == ("GET", "/api/public/projects"):
             return httpx.Response(200, json={"data": [PROJECT]})
+        if (request.method, request.url.path) == ("POST", "/api/public/scores"):
+            # In batches, as a JSON array. The SDK drops a batch answered without this JSON body, logging an error.
+            with self._lock:
+                self._scores.extend(json.loads(request.content))
+            return httpx.Response(202, json={"message": "Accepted"})
         return httpx.Response(404, json={"message": "Not found"})
 
     @property
@@ -298,14 +315,14 @@ def _observation(span: Any) -> Observation:
         type=attributes.get("langfuse.observation.type"),
         input=_json(attributes.get("langfuse.observation.input")),
         output=_json(attributes.get("langfuse.observation.output")),
-        metadata=_prefixed(attributes, OBSERVATION_METADATA),
+        metadata=_metadata(attributes, OBSERVATION_METADATA),
         level=attributes.get("langfuse.observation.level"),
         status_message=attributes.get("langfuse.observation.status_message"),
         model=attributes.get("langfuse.observation.model.name"),
         usage=_json(attributes.get("langfuse.observation.usage_details")),
         session_id=attributes.get("session.id"),
         user_id=attributes.get("user.id"),
-        trace_metadata=_prefixed(attributes, TRACE_METADATA),
+        trace_metadata=_metadata(attributes, TRACE_METADATA),
     )
 
 
@@ -329,6 +346,9 @@ def _json(text: Any) -> Any:
         return text
 
 
-def _prefixed(attributes: dict[str, Any], prefix: str) -> dict[str, Any]:
-    """The attributes whose keys begin with the prefix, by the rest of their keys."""
-    return {key.removeprefix(prefix): value for key, value in attributes.items() if key.startswith(prefix)}
+def _metadata(attributes: dict[str, Any], prefix: str) -> dict[str, Any]:
+    """
+    The metadata in the attributes whose keys begin with the prefix, by the rest of their keys, each value decoded from the
+    JSON the SDK v5 encodes it as, strings included, as Langfuse decodes it.
+    """
+    return {key.removeprefix(prefix): json.loads(value) for key, value in attributes.items() if key.startswith(prefix)}
