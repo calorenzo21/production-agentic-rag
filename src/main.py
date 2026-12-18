@@ -8,7 +8,7 @@ import uvicorn
 from fastapi import FastAPI
 from src.config import get_settings
 from src.db.factory import make_database
-from src.routers import agentic_ask, conversations, hybrid_search, models, papers, ping
+from src.routers import agentic_ask, conversations, feedback, hybrid_search, models, papers, ping
 from src.routers.ask import ask_router, stream_router
 from src.services.agents.factory import make_agentic_rag_service
 from src.services.cache.factory import make_cache_client
@@ -108,6 +108,7 @@ app.include_router(models.router, prefix="/api/v1")  # The models that can write
 app.include_router(conversations.router, prefix="/api/v1")  # The Conversations PostgreSQL holds
 app.include_router(agentic_ask.router, prefix="/api/v1")  # The agent's Answers
 app.include_router(agentic_ask.stream_router, prefix="/api/v1")  # The agent's Answers, streamed
+app.include_router(feedback.router, prefix="/api/v1")  # Scores of the agent's Answers
 
 
 if __name__ == "__main__":
