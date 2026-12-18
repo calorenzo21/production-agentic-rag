@@ -437,15 +437,29 @@ def ask_the_agent(question: str, conversations_started: set[str]) -> dict:
     return answer
 
 
-def test_a_real_question_plainly_in_scope_gets_the_agents_answer_with_papers_rag_db_holds_as_sources_saved_with_its_steps(
-    conversations_started: set[str],
-) -> None:
-    # About the Paper rag_db has held longest, which later Ingestions leave as it is, as the model judges the Chunks a
-    # question as broad as /ask's finds unsuitable, and the Answer then hangs on the Rephrased question it writes.
+def oldest_paper() -> tuple[str, str]:
+    """The arXiv ID and the title of the Paper rag_db has held longest, which later Ingestions leave as it is."""
     oldest = superuser_sql("rag_db", "SELECT arxiv_id || '|' || title FROM papers ORDER BY published_date, arxiv_id LIMIT 1")
     arxiv_id, title = oldest.split("|", 1)
+    return arxiv_id, title
 
-    answer = ask_the_agent(f"What does the paper '{title}' propose?", conversations_started)
+
+@pytest.fixture(scope="module")
+def agents_answer(conversations_started: set[str]) -> dict:
+    """
+    The agent's Answer to a real question plainly in scope, about the Paper rag_db has held longest, as the model judges
+    the Chunks a question as broad as /ask's finds unsuitable, and the Answer then hangs on the Rephrased question it
+    writes. Its Conversation is deleted once the checks are done.
+    """
+    _, title = oldest_paper()
+    return ask_the_agent(f"What does the paper '{title}' propose?", conversations_started)
+
+
+def test_a_real_question_plainly_in_scope_gets_the_agents_answer_with_papers_rag_db_holds_as_sources_saved_with_its_steps(
+    agents_answer: dict,
+) -> None:
+    arxiv_id, _ = oldest_paper()
+    answer = agents_answer
 
     assert answer["answer"], answer
     # Each Source with the PDF link of the Version rag_db holds, the Paper asked about among them.
@@ -457,6 +471,49 @@ def test_a_real_question_plainly_in_scope_gets_the_agents_answer_with_papers_rag
     # Saved, with whether the agent wrote it and its steps, which the migration added to the real PostgreSQL.
     [saved] = httpx.get(f"{CONVERSATIONS}/{answer['conversation_id']}", timeout=10).json()["answers"]
     assert (saved["agentic"], saved["reasoning_steps"]) == (True, answer["reasoning_steps"])
+
+
+def traced_by_id(trace_id: str, *names: str) -> list[dict]:
+    """
+    The observations of the trace of that id, read by it, once Langfuse holds its root span, which ends last, and an
+    observation of each name.
+    """
+    # The API's SDK sends them within a second, and Langfuse's worker writes them within seconds more.
+    for _ in range(30):
+        trace = observations(traceId=trace_id)
+        if {"agentic_rag_request", *names} <= {observation["name"] for observation in trace}:
+            return trace
+        time.sleep(2)
+
+    raise AssertionError(f"No trace {trace_id} with {names}: {[observation['name'] for observation in trace]}")
+
+
+def test_the_agents_real_question_is_traced_in_langfuse_with_its_generations_under_the_trace_id_it_returned(
+    agents_answer: dict,
+) -> None:
+    # Of 32 hexadecimal characters, the root span's trace id.
+    assert re.fullmatch(r"[0-9a-f]{32}", agents_answer["trace_id"] or ""), agents_answer
+
+    trace = traced_by_id(agents_answer["trace_id"], "guardrail_validation", "document_grading", "llm_generation")
+
+    root = root_of(trace)
+    assert (root["name"], root["sessionId"], json.loads(root["output"])["answer"]) == (
+        "agentic_rag_request",
+        agents_answer["conversation_id"],
+        agents_answer["answer"],
+    )
+    # Langfuse read the tokens the native Ollama counted for the scope judgement, each judgement of the Chunks and the
+    # Answer, which the API sends as the SDK's usage details.
+    generations = [
+        observation
+        for observation in trace
+        if observation["name"] in {"guardrail_validation", "document_grading", "llm_generation"}
+    ]
+    assert all(generation["usageDetails"]["input"] > 0 for generation in generations), generations
+    assert all(generation["usageDetails"]["output"] > 0 for generation in generations), generations
+    # The scope judgement's output, with its score, as the response's first step holds it.
+    [scope] = [observation for observation in trace if observation["name"] == "guardrail_validation"]
+    assert json.loads(scope["output"])["score"] == agents_answer["reasoning_steps"][0]["score"], scope
 
 
 def test_a_real_question_plainly_out_of_scope_is_refused_by_the_agent_without_a_search_or_sources(

@@ -67,14 +67,15 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     app.state.embeddings_service = embeddings_service
     ollama_client = make_ollama_client()
     app.state.ollama_client = ollama_client
-    # Once, with its graph compiled, where the course's builds it on every request (README.md).
-    app.state.agentic_rag = make_agentic_rag_service(opensearch_client, embeddings_service, ollama_client)
     # Unlike the course's, the cache's client does not reach Redis at startup, so the API starts without Redis (README.md).
     cache_client = make_cache_client(settings)
     app.state.cache_client = cache_client
     # The SDK sends traces from its own thread, so nothing on a request's path waits on Langfuse (README.md).
     langfuse_tracer = make_langfuse_tracer()
     app.state.langfuse_tracer = langfuse_tracer
+    # Once, with its graph compiled, where the course's builds it on every request, and with the tracer /ask and /stream
+    # are traced with (README.md).
+    app.state.agentic_rag = make_agentic_rag_service(opensearch_client, embeddings_service, ollama_client, langfuse_tracer)
 
     logger.info("API ready")
     yield

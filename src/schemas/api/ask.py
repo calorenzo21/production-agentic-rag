@@ -156,8 +156,11 @@ class AgenticAskResponse(AnswerResponse):
 
     reasoning_steps: list[ReasoningStep] = Field(..., description="The steps the agent took, in order")
     retrieval_attempts: int = Field(..., description="How many Searches the agent ran, at most 2")
-    # Null until the agent is traced.
-    trace_id: str | None = Field(None, description="The id of the question's trace in Langfuse, null when it is not traced")
+    # Where the course's is never set, so that /feedback cannot be used from a response (README.md).
+    trace_id: str | None = Field(
+        None,
+        description="The id of the question's trace in Langfuse, 32 hexadecimal characters, or null when tracing is off",
+    )
 
     model_config = ConfigDict(
         json_schema_extra={
@@ -181,7 +184,7 @@ class AgenticAskResponse(AnswerResponse):
                     {"step": "grade", "relevant": True, "reasoning": "The Chunks describe the transformer architecture."},
                 ],
                 "retrieval_attempts": 1,
-                "trace_id": None,
+                "trace_id": "4bf92f3577b34da6a3ce929d0e0e4736",
             }
         }
     )

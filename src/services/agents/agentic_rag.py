@@ -45,6 +45,8 @@ from src.services.agents.prompts import (
 )
 from src.services.answering import ChunksFound, embed_for_search, find_chunks
 from src.services.embeddings.jina_client import JinaEmbeddingsClient
+from src.services.langfuse.client import LangfuseTracer, RequestTrace
+from src.services.langfuse.tracer import RAGTracer
 from src.services.ollama.client import OllamaClient
 from src.services.opensearch.client import OpenSearchClient
 
@@ -57,8 +59,9 @@ NO_CHUNK_FOUND = "The Search found no Chunks."
 @dataclass(frozen=True)
 class Context:
     """
-    What a question's run of the graph reaches: the clients, and the question with its settings, which every step runs
-    with, where the course's fixes its model, top_k and Search mode in its configuration (README.md).
+    What a question's run of the graph reaches: the clients, the question with its settings, which every step runs with,
+    where the course's fixes its model, top_k and Search mode in its configuration, and its trace, which every step is a
+    span or a generation of, where the course's steps call methods its tracing client does not have (README.md).
     """
 
     opensearch_client: OpenSearchClient
@@ -67,6 +70,9 @@ class Context:
     request: AskRequest
     # The Conversation's earlier questions and Answers, as user and assistant messages, none for its first question.
     history: list[dict[str, str]]
+    # The tracer that traces /ask and /stream, and the question's trace, None when tracing is off.
+    tracer: RAGTracer
+    trace: RequestTrace | None
 
 
 @dataclass(frozen=True)
@@ -125,12 +131,13 @@ class AgentState(TypedDict):
 
 
 async def _structured_output[Output: BaseModel](
-    runtime: Runtime[Context], prompt: str, output_type: type[Output], *, temperature: float
+    runtime: Runtime[Context], name: str, prompt: str, output_type: type[Output], *, temperature: float
 ) -> Output:
     """
     The structured output the question's model writes for the prompt, sent as the chat's one message, as the course's
     sends it, through this repository's Ollama client, where the course's asks it for a method no revision of its client
-    defines, so that every judgement falls back (README.md).
+    defines, so that every judgement falls back (README.md). It is a generation of the question's trace, under the name
+    the course's agent gives its step's span.
 
     Raises:
         OllamaModelNotFound: Ollama does not have the question's model
@@ -139,9 +146,12 @@ async def _structured_output[Output: BaseModel](
     """
     context = runtime.context
     messages = [{"role": "user", "content": prompt}]
-    return await context.ollama_client.write_structured_output(
-        messages, context.request.model, output_type, temperature=temperature
-    )
+    with context.tracer.trace_generation(context.trace, context.request.model, messages, name=name) as generation:
+        reply = await context.ollama_client.write_structured_output(
+            messages, context.request.model, output_type, temperature=temperature
+        )
+        context.tracer.end_structured_generation(generation, reply)
+    return reply.output
 
 
 def _context_of(chunks: list[dict[str, Any]]) -> str:
@@ -167,11 +177,14 @@ async def standalone_question(state: AgentState, runtime: Runtime[Context]) -> d
     A follow-up's Standalone question, which the question's model rewrites it into with the Conversation's earlier
     questions and Answers, as /ask's, or the follow-up as written when the rewrite holds none. The agent judges, searches
     for and rephrases it, as a follow-up's pronouns make it look out of scope as written, and its words match nothing
-    useful in the Index. Not in the course, which answers each question on its own (README.md).
+    useful in the Index. Not in the course, which answers each question on its own (README.md). A generation of the
+    question's trace, as /ask's rewrite is.
     """
     context = runtime.context
     messages = context.ollama_client.prompt_builder.create_standalone_question_messages(context.request.query, context.history)
-    rewrite = await context.ollama_client.rewrite_as_standalone_question(messages, context.request.model)
+    with context.tracer.trace_rewrite(context.trace, context.request.model, messages) as generation:
+        rewrite = await context.ollama_client.rewrite_as_standalone_question(messages, context.request.model)
+        context.tracer.end_generation(generation, rewrite)
     standalone = rewrite.text or context.request.query
     logger.info(f"Standalone question: {standalone!r}")
     return {"question": standalone, "query": standalone, "steps": [StandaloneStep(question=standalone)]}
@@ -183,7 +196,7 @@ async def guardrail(state: AgentState, runtime: Runtime[Context]) -> dict[str, A
     fails the question, where the course's scores 50, which refuses it (README.md).
     """
     scoring = await _structured_output(
-        runtime, GUARDRAIL_PROMPT.format(question=state["question"]), GuardrailScoring, temperature=0
+        runtime, "guardrail_validation", GUARDRAIL_PROMPT.format(question=state["question"]), GuardrailScoring, temperature=0
     )
     in_scope = scoring.score >= GUARDRAIL_THRESHOLD
     logger.info(f"Scope judgement: {scoring.score}, {'in scope' if in_scope else 'out of scope'}: {scoring.reason}")
@@ -219,16 +232,23 @@ async def retrieve_papers(query: str, runtime: ToolRuntime[Context, AgentState])
     """
     Search the Chunks of the Papers the curator holds, as /ask searches, with the question's top_k, Search mode and
     Categories, falling back to words alone when Jina fails, where the course's searches with a fixed top_k and Search
-    mode, and fails when Jina fails (README.md).
+    mode, and fails when Jina fails (README.md). The embedding and the Search are spans of the question's trace, as /ask's
+    are, and the search_mode it runs with its root span's metadata.
     """
     context, request = runtime.context, runtime.context.request
     if runtime.tool_call_id is None:
         raise RuntimeError("The Search runs as a tool call only")
 
-    query_embedding, search_mode = await embed_for_search(context.embeddings_client.embed_query, query, request.use_hybrid)
-    found = await find_chunks(
-        context.opensearch_client, query, query_embedding, top_k=request.top_k, categories=request.categories
-    )
+    async def embed(text: str) -> list[float]:
+        with context.tracer.trace_embedding(context.trace, text):
+            return await context.embeddings_client.embed_query(text)
+
+    query_embedding, search_mode = await embed_for_search(embed, query, request.use_hybrid)
+    with context.tracer.trace_search(context.trace, query, request.top_k, search_mode) as span:
+        found = await find_chunks(
+            context.opensearch_client, query, query_embedding, top_k=request.top_k, categories=request.categories
+        )
+        context.tracer.end_search(span, found.chunks, found.arxiv_ids, found.total)
     logger.info(f"Search {runtime.state['retrieval_attempts']} for {query!r} found {len(found.chunks)} Chunks ({search_mode})")
 
     result = ToolMessage(
@@ -250,7 +270,7 @@ async def grade_documents(state: AgentState, runtime: Runtime[Context]) -> dict[
         step = GradeStep(relevant=False, reasoning=NO_CHUNK_FOUND)
     else:
         prompt = GRADE_DOCUMENTS_PROMPT.format(context=_context_of(search.found.chunks), question=state["question"])
-        grade = await _structured_output(runtime, prompt, GradeDocuments, temperature=0)
+        grade = await _structured_output(runtime, "document_grading", prompt, GradeDocuments, temperature=0)
         step = GradeStep(relevant=grade.binary_score == "yes", reasoning=grade.reasoning)
     logger.info(f"Judgement of the Chunks: {'suitable' if step.relevant else 'unsuitable'}: {step.reasoning}")
     return {"relevant": step.relevant, "steps": [step]}
@@ -274,7 +294,7 @@ async def rewrite_query(state: AgentState, runtime: Runtime[Context]) -> dict[st
     the question (README.md).
     """
     rewrite = await _structured_output(
-        runtime, REWRITE_PROMPT.format(question=state["question"]), QueryRewriteOutput, temperature=0.3
+        runtime, "query_rewriting", REWRITE_PROMPT.format(question=state["question"]), QueryRewriteOutput, temperature=0.3
     )
     rephrased = rewrite.rewritten_query.strip()
     if not rephrased:
@@ -288,13 +308,18 @@ async def generate_answer(state: AgentState, runtime: Runtime[Context]) -> dict[
     The Answer, written from the suitable Chunks with /ask's prompt and the question as written, after the Conversation's
     earlier questions and Answers, as /ask's, with their Sources. The course's writes it with its own prompt, which allows
     citing Papers by title, for the latest Rephrased question, without Sources or a Conversation, and returns the
-    exception's text as the Answer when it fails (README.md).
+    exception's text as the Answer when it fails (README.md). The building of its prompt is a span of the question's
+    trace, and the Answer a generation, as /ask's are.
     """
     context, search = runtime.context, _latest_search(state)
-    messages = context.ollama_client.prompt_builder.create_rag_messages(
-        context.request.query, search.found.chunks, context.history
-    )
-    reply = await context.ollama_client.generate_rag_answer(messages, model=context.request.model)
+    with context.tracer.trace_prompt_construction(context.trace, search.found.chunks) as span:
+        messages = context.ollama_client.prompt_builder.create_rag_messages(
+            context.request.query, search.found.chunks, context.history
+        )
+        context.tracer.end_prompt(span, messages)
+    with context.tracer.trace_generation(context.trace, context.request.model, messages) as generation:
+        reply = await context.ollama_client.generate_rag_answer(messages, model=context.request.model)
+        context.tracer.end_generation(generation, reply)
     return {"answer": WrittenAnswer(reply.text, search.found.sources, len(search.found.chunks), search.search_mode)}
 
 
@@ -339,18 +364,24 @@ def _build_graph() -> CompiledStateGraph[AgentState, Context, AgentState, AgentS
 class AgenticRAGService:
     """
     The agent, built once, at startup, with its graph compiled, where the course's builds it and compiles its graph on
-    every request (README.md).
+    every request (README.md). It traces its steps with the tracer that traces /ask and /stream, where the course's
+    rewrites the tracing client, so that /ask's and /stream's tracer breaks (README.md).
     """
 
     def __init__(
-        self, opensearch_client: OpenSearchClient, embeddings_client: JinaEmbeddingsClient, ollama_client: OllamaClient
+        self,
+        opensearch_client: OpenSearchClient,
+        embeddings_client: JinaEmbeddingsClient,
+        ollama_client: OllamaClient,
+        langfuse_tracer: LangfuseTracer,
     ) -> None:
         self.opensearch_client = opensearch_client
         self.embeddings_client = embeddings_client
         self.ollama_client = ollama_client
+        self.tracer = RAGTracer(langfuse_tracer)
         self.graph = _build_graph()
 
-    async def ask(self, request: AskRequest, history: list[dict[str, str]]) -> AgentRun:
+    async def ask(self, request: AskRequest, history: list[dict[str, str]], trace: RequestTrace | None) -> AgentRun:
         """
         The agent's run for the question, with the question's model, top_k, Search mode and Categories: its Answer, with
         the steps it took and how many Searches it ran.
@@ -359,6 +390,7 @@ class AgenticRAGService:
             request: The question, as written, with its settings
             history: The Conversation's earlier questions and Answers, as user and assistant messages, none for its first
                 question
+            trace: The question's trace, which each step is a span or a generation of, None when tracing is off
 
         Raises:
             OpenSearchException: OpenSearch fails a Search
@@ -366,7 +398,9 @@ class AgenticRAGService:
             OllamaOutputUnusable: A judgement or the Rephrased question does not match its schema
             OllamaException: Ollama does not answer, or fails, at any step
         """
-        context = Context(self.opensearch_client, self.embeddings_client, self.ollama_client, request, history)
+        context = Context(
+            self.opensearch_client, self.embeddings_client, self.ollama_client, request, history, self.tracer, trace
+        )
         initial: AgentState = {
             "question": request.query,
             "query": request.query,

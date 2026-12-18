@@ -40,6 +40,21 @@ class ChatReply:
         return cls(text=text, prompt_eval_count=response.get("prompt_eval_count"), eval_count=response.get("eval_count"))
 
 
+# Not in the course, whose agent's structured outputs come back without the tokens the model read and wrote, which no
+# trace records (README.md).
+@dataclass(frozen=True)
+class StructuredReply[Output: BaseModel]:
+    """
+    A structured output a model wrote in reply to a chat's messages, such as one of the agent's judgements, with how many
+    tokens it read and wrote, as Ollama counts them: prompt_eval_count and eval_count, each None when Ollama does not
+    report it.
+    """
+
+    output: Output
+    prompt_eval_count: int | None
+    eval_count: int | None
+
+
 # Not in the course, whose streaming client yields Ollama's chunks, from which its caller reads the text alone, so that no
 # trace records the tokens a model read and wrote (README.md).
 class ChatReplyStream:
@@ -383,7 +398,7 @@ class OllamaClient:
 
     async def write_structured_output[Output: BaseModel](
         self, messages: list[dict[str, str]], model: str, output_type: type[Output], *, temperature: float
-    ) -> Output:
+    ) -> StructuredReply[Output]:
         """
         Have a model write a structured output, such as the agent's judgements and its Rephrased question, through /api/chat
         with the output's JSON schema as Ollama's format, as the standalone question is written. The course's agent asks its
@@ -396,7 +411,7 @@ class OllamaClient:
             temperature: The temperature to write at
 
         Returns:
-            The structured output
+            The structured output, with the tokens the model read and wrote
 
         Raises:
             OllamaModelNotFound: Ollama does not have the model
@@ -414,9 +429,10 @@ class OllamaClient:
             options={"temperature": temperature, "num_ctx": self.num_ctx, "num_predict": 512},
         )
         try:
-            return output_type.model_validate_json(response.get("message", {}).get("content", ""))
+            output = output_type.model_validate_json(response.get("message", {}).get("content", ""))
         except ValidationError as e:
             raise OllamaOutputUnusable(f"The model's {output_type.__name__} does not match its schema: {e}") from e
+        return StructuredReply(output, response.get("prompt_eval_count"), response.get("eval_count"))
 
     async def generate_rag_answer(self, messages: list[dict[str, str]], model: str = "llama3.2") -> ChatReply:
         """
