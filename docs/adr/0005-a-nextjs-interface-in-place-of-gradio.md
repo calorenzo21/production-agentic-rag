@@ -10,4 +10,4 @@ Week 5 of the course adds a Gradio app, `src/gradio_app.py`, a thin client of `P
 
 ## Consequences
 
-The repository gains a Node toolchain beside Python's: Node 26 in `.nvmrc` and pnpm 11 in `packageManager`. No later Week touches the Gradio app, so its replacement needs no translation of later code. Week 7's `/ask-agentic` gets no place in the interface unless a later decision gives it one.
+The repository gains a Node toolchain beside Python's: Node 26 in `.nvmrc` and pnpm 11 in `packageManager`. No later Week touches the Gradio app, so its replacement needs no translation of later code. Week 7's agent has a place in it too: an Agent switch, on by default, sends questions to `/stream-agentic` (ADR 0008), and the interface shows the agent's steps as they arrive.
