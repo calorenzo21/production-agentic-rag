@@ -1,11 +1,13 @@
 """
-Each question to /ask, /stream and the agent's /ask-agentic traced in Langfuse, through the API, against a real
-PostgreSQL, OpenSearch and Redis, all disposable, with Jina AI, Ollama and Langfuse faked at their HTTP edges. The SDK
-sends the spans from its own thread, so each test reads what the fake Langfuse received once the API has stopped, which
-sends the spans still pending. The Papers whose Chunks an Answer is written from are stored as the Ingestion stores them,
-then indexed with the indexing module, as the DAG indexes them, once the API has created the Index at startup.
+Each question to /ask, /stream and the agent's /ask-agentic and /stream-agentic traced in Langfuse, through the API,
+against a real PostgreSQL, OpenSearch and Redis, all disposable, with Jina AI, Ollama and Langfuse faked at their HTTP
+edges. The SDK sends the spans from its own thread, so each test reads what the fake Langfuse received once the API has
+stopped, which sends the spans still pending. The Papers whose Chunks an Answer is written from are stored as the
+Ingestion stores them, then indexed with the indexing module, as the DAG indexes them, once the API has created the Index
+at startup.
 """
 
+import re
 import time
 import uuid
 from collections.abc import AsyncIterator, Callable
@@ -37,6 +39,7 @@ from tests.api.test_ask_agentic import (
     out_of_scope_answer,
     rephrased,
 )
+from tests.api.test_stream_agentic import STREAM_AGENTIC
 from tests.fake_jina import Failure as JinaFailure
 from tests.fake_jina import FakeJina
 from tests.fake_langfuse import Failure as LangfuseFailure
@@ -79,14 +82,14 @@ def started_api(database: BaseDatabase, opensearch: OpenSearch, redis: Redis, tr
 async def response_to(client: AsyncClient, endpoint: str, question: dict[str, Any]) -> dict[str, Any]:
     """
     The response to a question asked through the endpoint, as /ask gives it: /ask's or /ask-agentic's, or the fields of
-    /stream's events, which are /ask's, but for the pieces of text.
+    /stream's or /stream-agentic's events, which are /ask's, but for the pieces of text and the agent's steps.
     """
     response = await client.post(endpoint, json=question)
     assert response.status_code == 200, response.text
-    if endpoint != STREAM:
+    if endpoint not in {STREAM, STREAM_AGENTIC}:
         body: dict[str, Any] = response.json()
         return body
-    merged = {key: value for event in events(response) for key, value in event.items()}
+    merged = {key: value for event in events(response) if "step" not in event for key, value in event.items()}
     return {key: value for key, value in merged.items() if key not in {"chunk", "done"}}
 
 
@@ -893,5 +896,217 @@ async def test_when_langfuse_does_not_answer_or_fails_each_question_to_the_agent
         404,
         {"detail": "Conversation not found"},
     )
+    # Langfuse received nothing, and neither question waited for it, which the SDK gives up on after a second.
+    assert (tracing.traces, both_answered_after < 1) == ([], True)
+
+
+async def test_each_question_streamed_by_the_agent_is_a_trace_in_its_conversations_session_whose_id_its_first_event_carries(
+    started_api: StartedAPI, database: BaseDatabase, ollama: FakeOllama, tracing: FakeLangfuse
+) -> None:
+    async with started_api() as client:
+        await hold_two_papers(database)
+        ollama.writes_next(IN_SCOPE, SUITABLE)
+        first = await response_to(client, STREAM_AGENTIC, {"query": "attention", **BY_WORDS_ALONE})
+        ollama.writes_next("What does attention cost?", IN_SCOPE, SUITABLE)
+        follow_up = {"query": "What does it cost?", **continuing(first), **BY_WORDS_ALONE}
+        continued = await response_to(client, STREAM_AGENTIC, follow_up)
+
+    # The agent's trace name, with its Answer once saved.
+    assert [(trace.id, trace.name, trace.input, trace.session_id, trace.output["answer"]) for trace in tracing.traces] == [
+        (first["trace_id"], "agentic_rag_request", {"query": "attention"}, first["conversation_id"], first["answer"]),
+        (continued["trace_id"], "agentic_rag_request", {"query": "What does it cost?"}, first["conversation_id"], ollama.answer),
+    ]
+    # Every span of a question carries its session, those started in the stream, once it is open, included.
+    assert [sessions(trace) for trace in tracing.traces] == [{first["conversation_id"]}] * 2
+
+
+async def test_the_agents_streamed_trace_holds_the_spans_and_generations_its_trace_through_ask_agentic_holds(
+    started_api: StartedAPI, database: BaseDatabase, ollama: FakeOllama, tracing: FakeLangfuse
+) -> None:
+    async with started_api() as client:
+        await hold_two_papers(database)
+        # The same follow-up, which rephrases its Standalone question, through each endpoint, in a Conversation of its own.
+        for endpoint in (ASK_AGENTIC, STREAM_AGENTIC):
+            ollama.writes_next(IN_SCOPE, SUITABLE)
+            first = await response_to(client, endpoint, {"query": "attention", **BY_WORDS_ALONE})
+            ollama.writes_next("What does attention cost?", IN_SCOPE, UNSUITABLE, rephrased("speech recognition"), SUITABLE)
+            ollama.counts_tokens_next((310, 12), (420, 31), (650, 44), (380, 27), (640, 39), (1650, 96))
+            await response_to(client, endpoint, {"query": "What does it cost?", **continuing(first), **BY_WORDS_ALONE})
+
+    _, asked, _, streamed = tracing.traces
+
+    def observed(trace: Trace) -> list[tuple[Any, ...]]:
+        """Each observation, with what it read, but for its Conversation's id, what it wrote, its model and its tokens."""
+        return [
+            (
+                observation.type,
+                observation.name,
+                None if observation.name in {"conversation_history", "answer_save"} else observation.input,
+                observation.output,
+                observation.model,
+                observation.usage,
+            )
+            for observation in trace.observations
+        ]
+
+    assert observed(streamed) == observed(asked)
+    # The Answer's generation, which the stream wrote in pieces, with its text whole and the tokens Ollama's last piece
+    # carried.
+    assert (observed(streamed)[-2][1], observed(streamed)[-2][3:]) == (
+        "llm_generation",
+        (ollama.answer, "llama3.2:1b", {"input": 1650, "output": 96}),
+    )
+
+
+@pytest.mark.parametrize(
+    ("question", "fails", "status", "detail"),
+    [
+        pytest.param(
+            {"conversation_id": str(uuid.uuid4())}, lambda ollama: None, 404, "Conversation not found", id="404 Conversation"
+        ),
+        pytest.param(
+            {"model": "llama3.2:3b"},
+            lambda ollama: ollama.lacks("llama3.2:3b"),
+            422,
+            "Ollama does not have the model 'llama3.2:3b'",
+            id="422 model",
+        ),
+    ],
+)
+async def test_a_question_the_agent_refuses_before_its_stream_opens_ends_its_trace_as_an_error_with_its_status_and_message(
+    question: dict[str, str],
+    fails: Callable[[FakeOllama], None],
+    status: int,
+    detail: str,
+    started_api: StartedAPI,
+    database: BaseDatabase,
+    ollama: FakeOllama,
+    tracing: FakeLangfuse,
+) -> None:
+    async with started_api() as client:
+        await hold_two_papers(database)
+        fails(ollama)
+        response = await client.post(STREAM_AGENTIC, json={"query": "attention", **question})
+
+    [trace] = tracing.traces
+    assert (response.status_code, trace.output, errors(trace)) == (
+        status,
+        {"error": f"{status}: {detail}"},
+        [("ERROR", f"{status}: {detail}")],
+    )
+
+
+@pytest.mark.parametrize(
+    ("judgements", "fails", "failed"),
+    [
+        pytest.param(
+            (IN_SCOPE, SUITABLE),
+            lambda ollama: ollama.breaks_off(BreakOff.REPORTS_AN_ERROR),
+            "LLM service is currently unavailable",
+            id="ollama breaking off the answer",
+        ),
+        pytest.param(
+            ({"score": 150, "reason": "Beyond the scale."},),
+            lambda ollama: None,
+            "LLM service is currently unavailable",
+            id="unusable judgement",
+        ),
+    ],
+)
+async def test_a_stream_the_agent_ends_with_an_error_event_ends_its_trace_as_an_error_with_that_events_message(
+    judgements: tuple[dict[str, Any], ...],
+    fails: Callable[[FakeOllama], None],
+    failed: str,
+    started_api: StartedAPI,
+    database: BaseDatabase,
+    ollama: FakeOllama,
+    tracing: FakeLangfuse,
+) -> None:
+    ollama.writes_next(*judgements)
+    fails(ollama)
+
+    async with started_api() as client:
+        await hold_two_papers(database)
+        response = await client.post(STREAM_AGENTIC, json={"query": "attention", **BY_WORDS_ALONE})
+
+    [trace] = tracing.traces
+    assert (events(response)[-1], trace.output, errors(trace)) == ({"error": failed}, {"error": failed}, [("ERROR", failed)])
+    assert "answer_save" not in [name for _, name in steps(trace)]
+
+
+async def test_a_stream_whose_search_fails_once_open_ends_its_trace_as_an_error_with_its_events_message(
+    opensearch_down: None, started_api: StartedAPI, ollama: FakeOllama, tracing: FakeLangfuse
+) -> None:
+    ollama.writes_next(IN_SCOPE)
+
+    async with started_api() as client:
+        response = await client.post(STREAM_AGENTIC, json={"query": "attention"})
+
+    [trace] = tracing.traces
+    failed = "Search service is currently unavailable"
+    # With the search_mode the failed Search ran with, and nothing saved.
+    assert (events(response)[-1], errors(trace), trace.root.metadata) == (
+        {"error": failed},
+        [("ERROR", failed)],
+        {"search_mode": "hybrid"},
+    )
+    assert "answer_save" not in [name for _, name in steps(trace)]
+
+
+async def test_a_researcher_leaving_the_agents_stream_ends_its_trace_as_an_error_with_a_message(
+    database: BaseDatabase, opensearch: OpenSearch, redis: Redis, ollama: FakeOllama, tracing: FakeLangfuse
+) -> None:
+    ollama.writes_next(IN_SCOPE, SUITABLE)
+    ollama.stalls()
+
+    # Driven through ASGI, as the test client cannot disconnect midway.
+    async with LifespanManager(main.app) as manager:
+        await hold_two_papers(database)
+        await leaving_after_the_first_piece(manager.app, {"query": "attention", **BY_WORDS_ALONE}, STREAM_AGENTIC)
+
+    [trace] = tracing.traces
+    disconnected = "The researcher disconnected before the Answer was done"
+    assert (trace.output, errors(trace)) == ({"error": disconnected}, [("ERROR", disconnected)])
+    # The Answer's generation ended with the stream, and nothing was saved.
+    assert ("generation", "llm_generation") in steps(trace)
+    assert "answer_save" not in [name for _, name in steps(trace)]
+
+
+@pytest.mark.parametrize("failure", list(LangfuseFailure), ids=lambda failure: failure.value)
+async def test_when_langfuse_does_not_answer_or_fails_each_stream_of_the_agent_keeps_its_events_and_each_failure_its_status(
+    failure: LangfuseFailure,
+    started_api: StartedAPI,
+    database: BaseDatabase,
+    ollama: FakeOllama,
+    tracing: FakeLangfuse,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A second for each export, so that the API stops within the 5 seconds the test waits for, where the SDK would wait
+    # 30 for an export Langfuse does not answer, and retry one it refuses for as long. The API reads the settings again
+    # at its next startup, and again after the test.
+    monkeypatch.setenv("LANGFUSE__TIMEOUT", "1")
+    get_settings.cache_clear()
+    tracing.keeps_failing(failure)
+    ollama.writes_next(IN_SCOPE, SUITABLE)
+
+    async with started_api() as client:
+        await hold_two_papers(database)
+        asked = time.monotonic()
+        streamed = await client.post(STREAM_AGENTIC, json={"query": "attention", **BY_WORDS_ALONE})
+        not_found = await client.post(STREAM_AGENTIC, json={"query": "attention", "conversation_id": str(uuid.uuid4())})
+        both_answered_after = time.monotonic() - asked
+
+    sent = events(streamed)
+    [first] = [event for event in sent if "sources" in event]
+    assert (streamed.status_code, [event.get("step") for event in sent[:4]], first["sources"], sent[-1]) == (
+        200,
+        # Each step, then the first event.
+        ["scope", "search", "grade", None],
+        [{"arxiv_id": "2411.00001", "title": "Attention in transformers", "pdf_url": "https://arxiv.org/pdf/2411.00001v1"}],
+        {"answer": ollama.answer, "done": True},
+    )
+    # The trace's id, though Langfuse never received the trace.
+    assert re.fullmatch(r"[0-9a-f]{32}", first["trace_id"])
+    assert (not_found.status_code, not_found.json()) == (404, {"detail": "Conversation not found"})
     # Langfuse received nothing, and neither question waited for it, which the SDK gives up on after a second.
     assert (tracing.traces, both_answered_after < 1) == ([], True)

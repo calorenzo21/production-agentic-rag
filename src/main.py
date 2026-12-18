@@ -107,6 +107,7 @@ app.include_router(stream_router, prefix="/api/v1")  # Streaming RAG responses
 app.include_router(models.router, prefix="/api/v1")  # The models that can write an Answer
 app.include_router(conversations.router, prefix="/api/v1")  # The Conversations PostgreSQL holds
 app.include_router(agentic_ask.router, prefix="/api/v1")  # The agent's Answers
+app.include_router(agentic_ask.stream_router, prefix="/api/v1")  # The agent's Answers, streamed
 app.include_router(feedback.router, prefix="/api/v1")  # Scores of the agent's Answers
 
 

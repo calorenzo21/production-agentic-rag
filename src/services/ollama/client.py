@@ -223,6 +223,33 @@ class OllamaClient:
         except Exception as e:
             raise OllamaException(f"Error showing model {model!r}: {e}") from e
 
+    async def check_model(self, model: str) -> None:
+        """
+        Check that Ollama has the model, through /api/show, without asking it for anything, so that a question can be
+        refused before any of its steps runs, as /stream-agentic's is before its stream opens. Not in the course, whose
+        agent does not stream (README.md).
+
+        Raises:
+            OllamaModelNotFound: Ollama does not have the model
+            OllamaException: Ollama does not answer, or fails
+        """
+        try:
+            response = await self.client.post(f"{self.base_url}/api/show", json={"model": model})
+
+            if response.status_code == 404:
+                raise OllamaModelNotFound(model)
+            if response.status_code != 200:
+                raise OllamaException(f"Failed to show model {model!r}: {response.status_code}")
+
+        except httpx.ConnectError as e:
+            raise OllamaConnectionError(f"Cannot connect to Ollama service: {e}") from e
+        except httpx.TimeoutException as e:
+            raise OllamaTimeoutError(f"Ollama service timeout: {e}") from e
+        except OllamaException:
+            raise
+        except Exception as e:
+            raise OllamaException(f"Error showing model {model!r}: {e}") from e
+
     async def generate(self, model: str, prompt: str, stream: bool = False, **kwargs: Any) -> dict[str, Any] | None:
         """
         Generate text using specified model.
