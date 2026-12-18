@@ -30,7 +30,8 @@ export function ConversationPanel({
   /** The pane the Answers scroll in. */
   pane: Ref<HTMLElement>;
   onScroll: (event: UIEvent<HTMLElement>) => void;
-  onAsk: (question: Question) => void;
+  /** Called with the question, and whether the agent answers it. */
+  onAsk: (question: Question, withAgent: boolean) => void;
   onStop: () => void;
 }) {
   const [query, setQuery] = useState("");

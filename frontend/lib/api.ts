@@ -36,7 +36,7 @@ export interface Source {
   pdf_url: string;
 }
 
-/** A question, as /stream takes it. */
+/** A question, as /stream and /stream-agentic take it. */
 export interface Question {
   query: string;
   /** Without one, the API answers with OLLAMA_MODEL. */
@@ -50,6 +50,22 @@ export interface Question {
   /** The Conversation the question continues. Without one, it starts a new Conversation. */
   conversation_id?: string;
 }
+
+/**
+ * A step the agent took, as /stream-agentic sends it once it ends, and as the agent's Answer keeps it, named by its
+ * `step`.
+ */
+export type ReasoningStep =
+  /** A follow-up's Standalone question, which the agent judges, searches for and rephrases. */
+  | { step: "standalone"; question: string }
+  /** The scope judgement: the question's score, from 0 to 100, and whether it is in scope, at 60 or more. */
+  | { step: "scope"; score: number; in_scope: boolean }
+  /** A Search: which of the agent's Searches it was, from 1, what it searched for, and how many Chunks it found. */
+  | { step: "search"; attempt: number; query: string; chunks: number }
+  /** The judgement of the Chunks a Search found, all together: whether they suit the question, and why. */
+  | { step: "grade"; relevant: boolean; reasoning: string }
+  /** The Rephrased question the agent searches next, as the Chunks it found did not suit the question. */
+  | { step: "rephrase"; question: string };
 
 /**
  * Where the question stands in its Conversation, as the first event of /stream reports it: the Conversation it belongs
@@ -66,31 +82,37 @@ interface InConversation {
 }
 
 /**
- * An event of /stream: the Sources first, then each piece of the Answer's text, then the whole Answer once it is saved,
- * or an error with the API's fixed message. When no Chunk matches, a single final event carries what the first would.
+ * An event of /stream or /stream-agentic: with the agent, each of its steps first, then the Sources, then each piece of
+ * the Answer's text, then the whole Answer once it is saved, or an error with the API's fixed message. When no Chunk
+ * matches, /stream sends a single final event that carries what the first would.
  */
 export type AnswerEvent =
+  | ReasoningStep
   | ({ sources: Source[] } & InConversation)
   | { chunk: string }
   | ({ answer: string; done: true } & Partial<InConversation>)
   | { error: string };
 
 /**
- * The question's Answer, as /stream delivers it, event by event.
+ * The question's Answer, event by event, as /stream delivers it, or /stream-agentic when the agent answers it.
  *
  * @throws ApiError when the API fails before the Answer starts, as with a 503 or a 422, or a 404 for a Conversation it
  *   does not hold
  */
 export async function* streamAnswer(
   question: Question,
+  withAgent: boolean,
   signal: AbortSignal,
 ): AsyncGenerator<AnswerEvent> {
-  const response = await fetch("/api/v1/stream", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(question),
-    signal,
-  });
+  const response = await fetch(
+    withAgent ? "/api/v1/stream-agentic" : "/api/v1/stream",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(question),
+      signal,
+    },
+  );
   if (!response.ok) throw await failure(response);
   // EventSource cannot send a POST, so the server-sent events are read here, as the network delivers them: an event can
   // arrive in pieces, and several in one.
@@ -139,6 +161,8 @@ export interface SavedAnswer {
   text: string;
   /** Its Sources as they were shown. */
   sources: Source[];
+  /** The steps the agent took, or null when the agent did not write it. */
+  reasoning_steps: ReasoningStep[] | null;
 }
 
 /**

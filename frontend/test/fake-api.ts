@@ -1,5 +1,5 @@
 import { vi } from "vitest";
-import type { ModelList, SavedAnswer, Source } from "@/lib/api";
+import type { ModelList, ReasoningStep, SavedAnswer, Source } from "@/lib/api";
 
 /** What the API returns when it fails, with its fixed message. */
 export interface Failure {
@@ -10,13 +10,23 @@ export interface Failure {
 /** The id the API gives the Conversation that a question without a conversation_id starts. */
 export const startedConversationId = "0c7f3e2a-5b1d-4f8e-9a6c-2d4b8e1f7a90";
 
+/** Where a question goes without the agent, and with it. */
+const streamPath = "/api/v1/stream";
+const streamAgenticPath = "/api/v1/stream-agentic";
+
+/** The id of the question's trace in Langfuse, which the first event of /stream-agentic carries. */
+const traceId = "4bf92f3577b34da6a3ce929d0e0e4736";
+
 /**
- * An Answer as /stream delivers it, event by event, when the test writes them. The events are those of the API: the
- * Sources first, then each piece of text, then the whole Answer, or an error.
+ * An Answer as /stream or /stream-agentic delivers it, event by event, when the test writes them. The events are those
+ * of the API: with the agent, each of its steps first, then the Sources, then each piece of text, then the whole
+ * Answer, or an error.
  */
 export class FakeStream {
-  /** The questions sent to /stream, as the API received them. */
+  /** The questions sent to /stream or /stream-agentic, as the API received them. */
   readonly questions: Record<string, unknown>[] = [];
+  /** The path each question was sent to. */
+  readonly paths: string[] = [];
   /** Whether the researcher cancelled the request. */
   cancelled = false;
 
@@ -35,9 +45,14 @@ export class FakeStream {
     });
   }
 
+  /** A step the agent took, sent by /stream-agentic as it ends, before the first event. */
+  step(step: ReasoningStep) {
+    this.send(step);
+  }
+
   /**
    * The first event, with the Sources, the question the Search used, the question as written unless the test gives the
-   * standalone question it was rewritten into, and the Conversation's id.
+   * standalone question it was rewritten into, and the Conversation's id, and with the agent the trace's id.
    */
   start(sources: Source[] = [], searchQuery?: string) {
     this.send({
@@ -45,6 +60,7 @@ export class FakeStream {
       chunks_used: sources.length,
       search_mode: "hybrid",
       ...this.conversation(searchQuery),
+      ...(this.paths.at(-1) === streamAgenticPath && { trace_id: traceId }),
     });
   }
 
@@ -72,7 +88,10 @@ export class FakeStream {
     this.finish();
   }
 
-  /** The single event of an Answer for which no Chunk matched, which is final and starts or continues its Conversation too. */
+  /**
+   * The single event of an Answer for which no Chunk matched, which is final and starts or continues its Conversation
+   * too. Only /stream sends it.
+   */
   nothingFound() {
     this.send({
       answer:
@@ -95,8 +114,13 @@ export class FakeStream {
     this.controller.close();
   }
 
-  /** The HTTP response to a question, whose body the test writes. */
-  respond(question: Record<string, unknown>, signal?: AbortSignal | null) {
+  /** The HTTP response to a question sent to the path, whose body the test writes. */
+  respond(
+    path: string,
+    question: Record<string, unknown>,
+    signal?: AbortSignal | null,
+  ) {
+    this.paths.push(path);
     this.questions.push(question);
     signal?.addEventListener("abort", () => {
       this.cancelled = true;
@@ -135,17 +159,22 @@ const someModels: ModelList = {
   models: ["llama3.2:1b", "qwen2.5:7b"],
 };
 
+/** An Answer a Conversation holds, with the steps the agent took when the agent wrote it. */
+export type FakeAnswer = Omit<SavedAnswer, "reasoning_steps"> & {
+  reasoning_steps?: ReasoningStep[];
+};
+
 /** A Conversation the API holds, with its Answers in order, from which its listing comes. */
 export interface FakeConversation {
   id: string;
-  answers: SavedAnswer[];
+  answers: FakeAnswer[];
 }
 
 const notFound = { status: 404, detail: "Conversation not found" };
 
 /**
  * The API at the browser's HTTP edge: fetch answers what the API would, from what the test chooses, so the page runs
- * without the stack. Each question sent to /stream gets the next of the streams, in order.
+ * without the stack. Each question sent to /stream or /stream-agentic gets the next of the streams, in order.
  *
  * @returns the Conversations the API holds, the most recently active first, which the test can change as the API would
  */
@@ -193,9 +222,13 @@ export function fakeApi({
         return new Response(null, { status: 204 });
       }
       const next = streams.shift();
-      if (request.method === "POST" && path === "/api/v1/stream" && next) {
+      if (
+        request.method === "POST" &&
+        (path === streamPath || path === streamAgenticPath) &&
+        next
+      ) {
         return next instanceof FakeStream
-          ? next.respond(await request.json(), init?.signal)
+          ? next.respond(path, await request.json(), init?.signal)
           : reply(next);
       }
       return Response.json({ detail: "Not Found" }, { status: 404 });
@@ -217,13 +250,18 @@ function listed({ id, answers }: FakeConversation) {
   };
 }
 
-/** The Conversation as GET /api/v1/conversations/{id} returns it, each Answer with what it was written with. */
+/**
+ * The Conversation as GET /api/v1/conversations/{id} returns it, each Answer with what it was written with, and whether
+ * the agent wrote it, with its steps.
+ */
 function opened({ id, answers }: FakeConversation) {
   return {
     id,
     started_at: startedAt,
     answers: answers.map((answer) => ({
       ...answer,
+      agentic: answer.reasoning_steps !== undefined,
+      reasoning_steps: answer.reasoning_steps ?? null,
       model: "llama3.2:1b",
       top_k: 3,
       use_hybrid: true,

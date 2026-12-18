@@ -83,6 +83,67 @@ const aboutFewShot: FakeConversation = {
   ],
 };
 
+/** Three Answers, the first and the last written by the agent, the last to a follow-up. */
+const aboutAttention: FakeConversation = {
+  id: "3e8a1f5c-7b2d-4c9e-a1f0-6d5b4c3a2e1f",
+  answers: [
+    {
+      question: "What is attention?",
+      search_query: "What is attention?",
+      text: "Attention weighs every token against every other [arXiv:1706.03762].",
+      sources: [attention],
+      reasoning_steps: [
+        { step: "scope", score: 88, in_scope: true },
+        { step: "search", attempt: 1, query: "What is attention?", chunks: 3 },
+        {
+          step: "grade",
+          relevant: true,
+          reasoning: "The Chunks define attention.",
+        },
+      ],
+    },
+    {
+      question: "And BERT?",
+      search_query: "How does BERT use attention?",
+      text: "BERT attends in both directions [arXiv:1810.04805].",
+      sources: [bert],
+    },
+    {
+      question: "And its limitations?",
+      search_query: "What are the limitations of BERT?",
+      text: "Its input is capped at 512 tokens [arXiv:1810.04805].",
+      sources: [bert],
+      reasoning_steps: [
+        { step: "standalone", question: "What are the limitations of BERT?" },
+        { step: "scope", score: 79, in_scope: true },
+        {
+          step: "search",
+          attempt: 1,
+          query: "What are the limitations of BERT?",
+          chunks: 0,
+        },
+        {
+          step: "grade",
+          relevant: false,
+          reasoning: "The Search found no Chunks.",
+        },
+        { step: "rephrase", question: "BERT maximum sequence length" },
+        {
+          step: "search",
+          attempt: 2,
+          query: "BERT maximum sequence length",
+          chunks: 2,
+        },
+        {
+          step: "grade",
+          relevant: true,
+          reasoning: "The Chunks give BERT's input length.",
+        },
+      ],
+    },
+  ],
+};
+
 function conversationList() {
   return screen.getByRole("complementary", { name: "Conversations" });
 }
@@ -125,6 +186,16 @@ function sourcesOf(answer: HTMLElement) {
     .map((link) => [link.textContent, link.getAttribute("href")]);
 }
 
+/** The agent's steps the Answer shows, each as its text, or null when it shows none, as when they are collapsed. */
+function stepsShown(answer: HTMLElement) {
+  const steps = within(answer).queryByRole("list", { name: "Steps" });
+  return steps
+    ? within(steps)
+        .getAllByRole("listitem")
+        .map((step) => step.textContent)
+    : null;
+}
+
 /** Wait until the Answer being written is complete, when Send takes Stop's place again. */
 function untilWritten() {
   return screen.findByRole("button", { name: "Send" });
@@ -146,6 +217,11 @@ function setChunks(value: number) {
   fireEvent.change(screen.getByRole("slider", { name: "Chunks" }), {
     target: { value: String(value) },
   });
+}
+
+/** The switch that has the agent answer the question, through /stream-agentic, or not, through /stream. */
+function agentSwitch() {
+  return screen.getByRole("switch", { name: "Agent" });
 }
 
 function offered(selector: HTMLElement) {
@@ -880,6 +956,9 @@ test("a follow-up to an Answer for which nothing was found continues its Convers
   fakeApi({ stream: [first, followUp] });
   const user = userEvent.setup();
   render(<Page />);
+  // Through /stream, as the agent answers no question with that single event.
+  await openSettings(user);
+  await user.click(agentSwitch());
 
   await ask(user, "What are quantum transformers?");
   first.nothingFound();
@@ -961,6 +1040,280 @@ test("when the API cannot list the Conversations, the list shows its message", a
   expect(
     await within(conversationList()).findByRole("alert"),
   ).toHaveTextContent("Failed to list Conversations");
+});
+
+test("the Agent switch is on by default", async () => {
+  fakeApi({});
+  const user = userEvent.setup();
+  render(<Page />);
+
+  await openSettings(user);
+
+  expect(agentSwitch()).toBeChecked();
+});
+
+test.each([
+  ["on", "/api/v1/stream-agentic"],
+  ["off", "/api/v1/stream"],
+])(
+  "with the Agent switch %s, a question goes to %s with the values the controls hold and the Conversation's id",
+  async (agent, path) => {
+    const stream = new FakeStream();
+    fakeApi({
+      models: { default: "llama3.2:1b", models: ["llama3.2:1b", "qwen2.5:7b"] },
+      stream,
+      conversations: [aboutTransformers],
+    });
+    const user = userEvent.setup();
+    render(<Page />);
+
+    await openConversation(user, "What are transformers?");
+    await untilShown(2);
+    await user.selectOptions(await modelSelector(), "qwen2.5:7b");
+    await openSettings(user);
+    if (agent === "off") await user.click(agentSwitch());
+    setChunks(5);
+    await user.click(
+      screen.getByRole("switch", { name: "Search by words and meaning" }),
+    );
+    await user.type(
+      screen.getByRole("textbox", { name: "Categories" }),
+      "cs.LG",
+    );
+    await ask(user, "Which of them is the largest?");
+
+    await waitFor(() => expect(stream.paths).toEqual([path]));
+    expect(stream.questions).toEqual([
+      {
+        query: "Which of them is the largest?",
+        model: "qwen2.5:7b",
+        top_k: 5,
+        use_hybrid: false,
+        categories: ["cs.LG"],
+        conversation_id: aboutTransformers.id,
+      },
+    ]);
+  },
+);
+
+test("the Agent switch keeps its value when a Conversation is opened", async () => {
+  const stream = new FakeStream();
+  fakeApi({ stream, conversations: [aboutAttention] });
+  const user = userEvent.setup();
+  render(<Page />);
+
+  await openSettings(user);
+  await user.click(agentSwitch());
+  // Its last Answer, which the agent wrote.
+  await openConversation(user, "What is attention?");
+  await untilShown(3);
+
+  expect(agentSwitch()).not.toBeChecked();
+  await ask(user, "And GPT-3?");
+  await waitFor(() => expect(stream.paths).toEqual(["/api/v1/stream"]));
+});
+
+test("the agent's steps show as they arrive", async () => {
+  const stream = new FakeStream();
+  fakeApi({ stream });
+  const user = userEvent.setup();
+  render(<Page />);
+
+  await ask(user, "How do transformers handle long inputs?");
+  stream.step({ step: "scope", score: 82, in_scope: true });
+  const answer = await theAnswer();
+  await waitFor(() => expect(stepsShown(answer)).toEqual(["In scope (82)"]));
+  stream.step({
+    step: "search",
+    attempt: 1,
+    query: "How do transformers handle long inputs?",
+    chunks: 3,
+  });
+  stream.step({
+    step: "grade",
+    relevant: false,
+    reasoning: "The Chunks describe recurrent networks.",
+  });
+  stream.step({
+    step: "rephrase",
+    question: "transformer attention over long sequences",
+  });
+  stream.step({
+    step: "search",
+    attempt: 2,
+    query: "transformer attention over long sequences",
+    chunks: 1,
+  });
+  stream.step({
+    step: "grade",
+    relevant: true,
+    reasoning: "The Chunk describes sparse attention.",
+  });
+
+  await waitFor(() =>
+    expect(stepsShown(answer)).toEqual([
+      "In scope (82)",
+      "Searched: 3 Chunks",
+      "Not suitable",
+      "Rephrased: “transformer attention over long sequences”",
+      "Searched again: 1 Chunk",
+      "Suitable",
+    ]),
+  );
+});
+
+test("the agent's steps collapse once the Answer's text begins, and open with a click", async () => {
+  const stream = new FakeStream();
+  fakeApi({ stream });
+  const user = userEvent.setup();
+  render(<Page />);
+
+  await ask(user, "What are transformers?");
+  stream.step({ step: "scope", score: 91, in_scope: true });
+  stream.step({
+    step: "search",
+    attempt: 1,
+    query: "What are transformers?",
+    chunks: 3,
+  });
+  stream.step({
+    step: "grade",
+    relevant: true,
+    reasoning: "The Chunks define the transformer.",
+  });
+  stream.start([attention]);
+  const answer = await theAnswer();
+  await within(answer).findByRole("list", { name: "Sources" });
+  // The Sources come before the text, while the steps are still open.
+  expect(stepsShown(answer)).toHaveLength(3);
+  stream.write("Transformers are");
+  await within(answer).findByText("Transformers are");
+
+  expect(stepsShown(answer)).toBeNull();
+  await user.click(within(answer).getByRole("button", { name: "Steps" }));
+  expect(stepsShown(answer)).toEqual([
+    "In scope (91)",
+    "Searched: 3 Chunks",
+    "Suitable",
+  ]);
+});
+
+test("the agent's steps collapse once the Answer's text begins, though the researcher reopened them while it worked", async () => {
+  const stream = new FakeStream();
+  fakeApi({ stream });
+  const user = userEvent.setup();
+  render(<Page />);
+
+  await ask(user, "What are transformers?");
+  stream.step({ step: "scope", score: 91, in_scope: true });
+  const answer = await theAnswer();
+  const steps = await within(answer).findByRole("button", { name: "Steps" });
+  await user.click(steps);
+  await user.click(steps);
+  expect(stepsShown(answer)).toEqual(["In scope (91)"]);
+  stream.start([attention]);
+  stream.write("Transformers are");
+  await within(answer).findByText("Transformers are");
+
+  expect(stepsShown(answer)).toBeNull();
+});
+
+test("the agent's refusal of an Out-of-scope question shows without Sources", async () => {
+  const stream = new FakeStream();
+  fakeApi({ stream });
+  const user = userEvent.setup();
+  render(<Page />);
+
+  await ask(user, "How do I bake sourdough bread?");
+  // The refusal's text arrives in one piece, after a first event without Sources.
+  stream.step({ step: "scope", score: 4, in_scope: false });
+  stream.answer(
+    "I apologize, but I can only help with questions about academic research papers in Computer Science, Artificial " +
+      "Intelligence, and Machine Learning from arXiv.\n\nYour question: 'How do I bake sourdough bread?'",
+  );
+  await untilWritten();
+
+  const answer = await theAnswer();
+  expect(answer).toHaveTextContent(
+    "Your question: 'How do I bake sourdough bread?'",
+  );
+  expect(
+    within(answer).queryByRole("list", { name: "Sources" }),
+  ).not.toBeInTheDocument();
+  await user.click(within(answer).getByRole("button", { name: "Steps" }));
+  expect(stepsShown(answer)).toEqual(["Out of scope (4)"]);
+});
+
+test("the agent's error event shows the API's message, and the next question starts a Conversation", async () => {
+  const first = new FakeStream();
+  const next = new FakeStream();
+  fakeApi({ stream: [first, next] });
+  const user = userEvent.setup();
+  render(<Page />);
+
+  await ask(user, "What are transformers?");
+  first.step({ step: "scope", score: 91, in_scope: true });
+  first.start([attention]);
+  first.write("Transformers are");
+  first.fail("Failed to complete the answer");
+
+  expect(await within(await theAnswer()).findByRole("alert")).toHaveTextContent(
+    "Failed to complete the answer",
+  );
+  // The API saved nothing, so the Conversation the first event named does not exist.
+  await ask(user, "What are transformers?");
+  await waitFor(() => expect(next.questions).toHaveLength(1));
+  expect(next.questions[0]).not.toHaveProperty("conversation_id");
+});
+
+test("Stop, while the agent works, cancels the request", async () => {
+  const stream = new FakeStream();
+  fakeApi({ stream });
+  const user = userEvent.setup();
+  render(<Page />);
+
+  await ask(user, "What are transformers?");
+  stream.step({ step: "scope", score: 91, in_scope: true });
+  const answer = await theAnswer();
+  await waitFor(() => expect(stepsShown(answer)).toEqual(["In scope (91)"]));
+  await user.click(screen.getByRole("button", { name: "Stop" }));
+
+  expect(stream.cancelled).toBe(true);
+  expect(await within(answer).findByText("Stopped")).toBeInTheDocument();
+});
+
+test("a reopened Conversation shows the agent's steps for each of its Answers, collapsed, and none for an Answer written without it", async () => {
+  fakeApi({ conversations: [aboutAttention] });
+  const user = userEvent.setup();
+  render(<Page />);
+
+  await openConversation(user, "What is attention?");
+
+  await untilShown(3);
+  const [first, second, third] = theAnswers().getAllByRole("article", {
+    name: "Answer",
+  });
+  expect(stepsShown(first)).toBeNull();
+  await user.click(within(first).getByRole("button", { name: "Steps" }));
+  expect(stepsShown(first)).toEqual([
+    "In scope (88)",
+    "Searched: 3 Chunks",
+    "Suitable",
+  ]);
+  expect(
+    within(second).queryByRole("button", { name: "Steps" }),
+  ).not.toBeInTheDocument();
+  expect(stepsShown(third)).toBeNull();
+  await user.click(within(third).getByRole("button", { name: "Steps" }));
+  expect(stepsShown(third)).toEqual([
+    "Standalone question: “What are the limitations of BERT?”",
+    "In scope (79)",
+    "Searched: no Chunks",
+    "Not suitable",
+    "Rephrased: “BERT maximum sequence length”",
+    "Searched again: 2 Chunks",
+    "Suitable",
+  ]);
 });
 
 test("opening the Conversation the researcher is in leaves its Answer being written", async () => {
