@@ -516,6 +516,38 @@ def test_the_agents_real_question_is_traced_in_langfuse_with_its_generations_und
     assert json.loads(scope["output"])["score"] == agents_answer["reasoning_steps"][0]["score"], scope
 
 
+def scores_of(trace_id: str) -> list[dict]:
+    """
+    The scores Langfuse holds for the trace of that id, with their comments, read with the project's keys through the v4
+    server's scores' endpoint, /api/public/v3/scores, as it answers 404 to reading /api/public/scores.
+    """
+    keys = (ENV["LANGFUSE__PUBLIC_KEY"], ENV["LANGFUSE__SECRET_KEY"])
+    query = {"traceId": trace_id, "fields": "details", "limit": 100}
+    response = httpx.get(f"{LANGFUSE_URL}/api/public/v3/scores", params=query, auth=keys, timeout=10)
+    assert response.status_code == 200, response.text
+    scores: list[dict] = response.json()["data"]
+    return scores
+
+
+def test_a_score_sent_through_feedback_for_the_agents_real_question_reaches_langfuse_on_its_trace(
+    agents_answer: dict,
+) -> None:
+    feedback = {"trace_id": agents_answer["trace_id"], "score": 1, "comment": "Sent by make smoke."}
+
+    response = httpx.post("http://localhost:8000/api/v1/feedback", json=feedback, timeout=10)
+
+    assert (response.status_code, response.json()) == (200, {"success": True, "message": "Feedback recorded successfully"})
+    # The API's SDK sends it within a second, and Langfuse's worker writes it within seconds more.
+    for _ in range(30):
+        scores = scores_of(agents_answer["trace_id"])
+        if scores:
+            break
+        time.sleep(2)
+    assert [(score["name"], score["value"], score["comment"]) for score in scores] == [
+        ("user-feedback", 1, "Sent by make smoke.")
+    ]
+
+
 def test_a_real_question_plainly_out_of_scope_is_refused_by_the_agent_without_a_search_or_sources(
     conversations_started: set[str],
 ) -> None:

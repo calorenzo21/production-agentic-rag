@@ -243,6 +243,32 @@ class LangfuseTracer:
         except Exception as e:
             logger.error(f"Error updating span: {e}")
 
+    # Week 7's, which /feedback calls, through the SDK v5's create_score, where the course's calls score, which its SDK v3
+    # does not have, so it records no score. The SDK queues the score, so it returns at once, sending nothing (README.md).
+    def submit_feedback(
+        self,
+        trace_id: str,
+        score: float,
+        name: str = "user-feedback",
+        comment: str | None = None,
+    ) -> None:
+        """
+        Score a trace with a researcher's judgement. The SDK sends the score from its own thread, through the tracer's HTTP
+        client, so nothing waits on Langfuse, nor learns whether it holds the trace.
+
+        :param trace_id: The trace's id, as /ask-agentic returns it
+        :param score: The score, from -1 to 1
+        :param name: The score's name
+        :param comment: The researcher's comment, if any
+        """
+        if not self.client:
+            return
+
+        try:
+            self.client.create_score(trace_id=trace_id, name=name, value=score, comment=comment)
+        except Exception as e:
+            logger.error(f"Error submitting feedback: {e}")
+
     def flush(self) -> None:
         """Flush any pending traces."""
         if self.client:
