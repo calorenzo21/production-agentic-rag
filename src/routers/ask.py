@@ -1,5 +1,4 @@
 import asyncio
-import json
 import logging
 import time
 from collections.abc import AsyncGenerator
@@ -12,6 +11,7 @@ from fastapi.responses import StreamingResponse
 from src.db.interfaces.base import BaseDatabase
 from src.dependencies import CacheDep, DatabaseDep, EmbeddingsDep, LangfuseDep, OllamaDep, OpenSearchDep, SettingsDep
 from src.exceptions import CacheUnavailable
+from src.routers.events import RESEARCHER_DISCONNECTED, event, event_stream
 from src.routers.failures import http_exception_for
 from src.schemas.api.ask import AskRequest, AskResponse, Source
 from src.services.answering import embed_for_search, find_chunks, read_history, save_answer
@@ -32,8 +32,6 @@ stream_router = APIRouter(tags=["stream"])
 NO_CHUNK_ANSWER = "I couldn't find any relevant information in the papers to answer your question."
 # What the error event of a stream that fails once open says, whatever the failure, as does its trace.
 ANSWER_FAILED = "Failed to complete the answer"
-# What the trace of a stream the researcher leaves before its Answer is saved says.
-RESEARCHER_DISCONNECTED = "The researcher disconnected before the Answer was done"
 
 
 async def _prepare_chunks_and_sources(
@@ -298,7 +296,7 @@ async def ask_question_stream(
                 # Marked as a hit, with its Answer, once saved, as /ask's, where the course's leaves the trace without an
                 # output (README.md).
                 rag_tracer.end_request(trace, response, time.time() - start_time, cache_hit=True)
-                return _event_stream(_events_of(response))
+                return event_stream(_events_of(response))
 
             # As /ask's, the question belongs to a Conversation, whose earlier questions and Answers the Answer is written
             # with, read before the Search, so that a Conversation that does not exist costs none (README.md).
@@ -338,7 +336,7 @@ async def ask_question_stream(
                     conversation_id=conversation_id,
                 )
                 rag_tracer.end_request(trace, response, time.time() - start_time, cache_hit=False)
-                return _event_stream(
+                return event_stream(
                     _one_event(
                         {
                             "answer": text,
@@ -387,9 +385,9 @@ async def ask_question_stream(
 
                 # Stream the answer, from its first piece of text, which came before the stream opened
                 if first_piece is not None:
-                    yield _event({"chunk": first_piece})
+                    yield event({"chunk": first_piece})
                 async for piece in reply_stream:
-                    yield _event({"chunk": piece})
+                    yield event({"chunk": piece})
                 # With the streamed text, and the tokens the model read and wrote, which Ollama's last piece carries,
                 # where the course's records neither (README.md).
                 reply = reply_stream.reply
@@ -427,7 +425,7 @@ async def ask_question_stream(
         except Exception:
             logger.exception("Streaming error")
             rag_tracer.end_request_with_error(trace, ANSWER_FAILED)
-            yield _event({"error": ANSWER_FAILED})
+            yield event({"error": ANSWER_FAILED})
             return
         # The researcher disconnecting before the Answer is saved, which cancels the stream where it waits, or closes it
         # where it sends, ends the trace at the error level too, where the course's leaves it as it was (README.md).
@@ -443,19 +441,14 @@ async def ask_question_stream(
         # fails the stream. The course's caches whatever it streamed once its stream ends, though it ended before Ollama
         # said it was done (README.md).
         await _write_cache(cache_client, request, response, may_cache=may_cache)
-        yield _event({"answer": reply.text, "done": True})
+        yield event({"answer": reply.text, "done": True})
 
-    return _event_stream(generate_stream())
-
-
-def _event(data: dict[str, Any]) -> str:
-    """A server-sent event that holds the data as JSON."""
-    return f"data: {json.dumps(data)}\n\n"
+    return event_stream(generate_stream())
 
 
 def _first_event(*, sources: list[Source], chunks_used: int, search_mode: str, search_query: str, conversation_id: UUID) -> str:
     """The first event of a streamed Answer, written or from the cache, which comes before its text."""
-    return _event(
+    return event(
         {
             "sources": [source.model_dump() for source in sources],
             "chunks_used": chunks_used,
@@ -481,18 +474,10 @@ async def _events_of(response: AskResponse) -> AsyncGenerator[str, None]:
         search_query=response.search_query,
         conversation_id=response.conversation_id,
     )
-    yield _event({"chunk": response.answer})
-    yield _event({"answer": response.answer, "done": True})
+    yield event({"chunk": response.answer})
+    yield event({"answer": response.answer, "done": True})
 
 
 async def _one_event(data: dict[str, Any]) -> AsyncGenerator[str, None]:
     """A stream of one server-sent event, which holds the data as JSON."""
-    yield _event(data)
-
-
-def _event_stream(events: AsyncGenerator[str, None]) -> StreamingResponse:
-    """The response that streams the events."""
-    # Declared as a stream of server-sent events, where the course's declares text/plain (README.md).
-    return StreamingResponse(
-        events, media_type="text/event-stream", headers={"Cache-Control": "no-cache", "Connection": "keep-alive"}
-    )
+    yield event(data)

@@ -9,8 +9,11 @@ answers each question on its own, a follow-up is first rewritten into its Standa
 from, and its Answer is written with the Conversation's earlier questions and Answers, as /ask's (README.md).
 """
 
+import asyncio
 import logging
 import operator
+from collections import deque
+from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from typing import Annotated, Any, TypedDict
 
@@ -47,7 +50,7 @@ from src.services.answering import ChunksFound, embed_for_search, find_chunks
 from src.services.embeddings.jina_client import JinaEmbeddingsClient
 from src.services.langfuse.client import LangfuseTracer, RequestTrace
 from src.services.langfuse.tracer import RAGTracer
-from src.services.ollama.client import OllamaClient
+from src.services.ollama.client import ChatReply, OllamaClient
 from src.services.opensearch.client import OpenSearchClient
 
 logger = logging.getLogger(__name__)
@@ -73,6 +76,9 @@ class Context:
     # The tracer that traces /ask and /stream, and the question's trace, None when tracing is off.
     tracer: RAGTracer
     trace: RequestTrace | None
+    # Whether the Answer is streamed as the model writes it, as /stream-agentic sends it, or written whole, as
+    # /ask-agentic returns it.
+    streams_answer: bool = False
 
 
 @dataclass(frozen=True)
@@ -94,6 +100,24 @@ class WrittenAnswer:
     sources: list[Source]
     chunks_used: int
     search_mode: str | None
+
+
+@dataclass(frozen=True)
+class AnswerStart:
+    """
+    The Answer the agent starts to give, a refusal included, as a stream sends it before its text: its Sources, how many
+    Chunks it is written from, the search_mode of the Search they came from, or of the last that ran, none for an
+    Out-of-scope question, and the question the agent judged and searched for.
+    """
+
+    sources: list[Source]
+    chunks_used: int
+    search_mode: str | None
+    search_query: str
+
+
+# What a question's run of the agent streams: each step as it ends, then the Answer's start, then each piece of its text.
+type AgentEvent = ReasoningStep | AnswerStart | str
 
 
 @dataclass(frozen=True)
@@ -208,13 +232,13 @@ def after_guardrail(state: AgentState) -> str:
     return "retrieve" if state["in_scope"] else "out_of_scope"
 
 
-async def out_of_scope(state: AgentState) -> dict[str, Any]:
+async def out_of_scope(state: AgentState, runtime: Runtime[Context]) -> dict[str, Any]:
     """
     The refusal of an Out-of-scope question, the course's, which quotes the question judged, a follow-up's Standalone
     question, as an Answer without Sources or a Search.
     """
     refusal = WrittenAnswer(OUT_OF_SCOPE_ANSWER.format(question=state["question"]), sources=[], chunks_used=0, search_mode=None)
-    return {"answer": refusal}
+    return _given_whole(refusal, state, runtime)
 
 
 async def retrieve(state: AgentState) -> dict[str, Any]:
@@ -309,7 +333,8 @@ async def generate_answer(state: AgentState, runtime: Runtime[Context]) -> dict[
     earlier questions and Answers, as /ask's, with their Sources. The course's writes it with its own prompt, which allows
     citing Papers by title, for the latest Rephrased question, without Sources or a Conversation, and returns the
     exception's text as the Answer when it fails (README.md). The building of its prompt is a span of the question's
-    trace, and the Answer a generation, as /ask's are.
+    trace, and the Answer a generation, as /ask's are. Streamed, its start, then each piece of its text as the model
+    writes it, go to the graph's stream, as /stream sends them.
     """
     context, search = runtime.context, _latest_search(state)
     with context.tracer.trace_prompt_construction(context.trace, search.found.chunks) as span:
@@ -317,16 +342,51 @@ async def generate_answer(state: AgentState, runtime: Runtime[Context]) -> dict[
             context.request.query, search.found.chunks, context.history
         )
         context.tracer.end_prompt(span, messages)
+    answer_start = AnswerStart(search.found.sources, len(search.found.chunks), search.search_mode, state["question"])
+    runtime.stream_writer(answer_start)
     with context.tracer.trace_generation(context.trace, context.request.model, messages) as generation:
-        reply = await context.ollama_client.generate_rag_answer(messages, model=context.request.model)
+        if context.streams_answer:
+            reply = await _streamed_answer(messages, runtime)
+        else:
+            reply = await context.ollama_client.generate_rag_answer(messages, model=context.request.model)
         context.tracer.end_generation(generation, reply)
     return {"answer": WrittenAnswer(reply.text, search.found.sources, len(search.found.chunks), search.search_mode)}
 
 
-async def no_relevant_papers(state: AgentState) -> dict[str, Any]:
+async def _streamed_answer(messages: list[dict[str, str]], runtime: Runtime[Context]) -> ChatReply:
+    """
+    The Answer the question's model writes, streamed through the method /stream's is, each piece of its text going to the
+    graph's stream as the model writes it.
+
+    Raises:
+        OllamaModelNotFound: Ollama does not have the question's model
+        OllamaException: Ollama does not answer, or fails, before the Answer is done
+    """
+    reply_stream = runtime.context.ollama_client.generate_rag_answer_stream(messages, model=runtime.context.request.model)
+    try:
+        async for piece in reply_stream:
+            runtime.stream_writer(piece)
+    finally:
+        # However it ends, Ollama's stream is closed, which cancels the generation unless it is done, as when the
+        # researcher leaves.
+        await reply_stream.aclose()
+    return reply_stream.reply
+
+
+async def no_relevant_papers(state: AgentState, runtime: Runtime[Context]) -> dict[str, Any]:
     """The course's reply when no Search found Chunks that suit the question, as an Answer without Sources."""
     reply = WrittenAnswer(NO_RELEVANT_PAPERS_ANSWER, sources=[], chunks_used=0, search_mode=_latest_search(state).search_mode)
-    return {"answer": reply}
+    return _given_whole(reply, state, runtime)
+
+
+def _given_whole(answer: WrittenAnswer, state: AgentState, runtime: Runtime[Context]) -> dict[str, Any]:
+    """
+    The update that gives an Answer no model writes, a refusal, which goes to the graph's stream as a written Answer does:
+    its start, then its text, in one piece.
+    """
+    runtime.stream_writer(AnswerStart(answer.sources, answer.chunks_used, answer.search_mode, state["question"]))
+    runtime.stream_writer(answer.text)
+    return {"answer": answer}
 
 
 def _build_graph() -> CompiledStateGraph[AgentState, Context, AgentState, AgentState]:
@@ -359,6 +419,130 @@ def _build_graph() -> CompiledStateGraph[AgentState, Context, AgentState, AgentS
     workflow.add_edge("no_relevant_papers", END)
 
     return workflow.compile()
+
+
+def _initial_state(request: AskRequest) -> AgentState:
+    """The state a question's run of the graph starts from: the question as written, before any step."""
+    return {
+        "question": request.query,
+        "query": request.query,
+        "messages": [],
+        "retrieval_attempts": 0,
+        "in_scope": False,
+        "relevant": False,
+        "steps": [],
+        "answer": None,
+    }
+
+
+def _run_of(state: dict[str, Any]) -> AgentRun:
+    """
+    The run the graph's final state tells, as LangGraph returns it, untyped: the Answer, the steps, the Searches, and the
+    question judged.
+    """
+    answer: WrittenAnswer | None = state["answer"]
+    if answer is None:
+        raise RuntimeError("The graph ended without an Answer")
+    return AgentRun(
+        answer,
+        reasoning_steps=state["steps"],
+        retrieval_attempts=state["retrieval_attempts"],
+        search_query=state["question"],
+    )
+
+
+class AgentRunStream:
+    """
+    A question's run of the agent, streamed: each step as it ends, then the Answer's start, then each piece of its text,
+    through async iteration, and the run, once the graph has ended. Like ChatReplyStream, it is closed once read, which
+    stops the graph should it still run.
+
+    The graph's stream is read by a task of its own, so that a cancellation of the reader reaches the graph once, through
+    aclose. Starlette cancels a stream the researcher leaves through anyio, which cancels it again at each await, and
+    LangGraph stops the step that runs from a task of its own, which a second cancellation would cancel before it runs,
+    so that the step, such as the Answer's generation, would run on.
+    """
+
+    def __init__(self, graph_stream: AsyncIterator[Any]) -> None:
+        """
+        :param graph_stream: The graph's stream, in its values and custom modes: each a mode and its data, the state after
+            each step, or what a step wrote to the stream
+        """
+        self._graph_stream = graph_stream
+        # What the reader took from the graph's stream, in order, then the failure that ended it, or None once it ended.
+        self._received: asyncio.Queue[tuple[str, Any] | Exception | None] = asyncio.Queue()
+        self._reader: asyncio.Task[None] | None = None
+        self._pending: deque[AgentEvent] = deque()
+        self._steps_sent = 0
+        # The state after the latest step, as LangGraph streams it, untyped.
+        self._state: dict[str, Any] | None = None
+        self._ended = False
+
+    def __aiter__(self) -> "AgentRunStream":
+        return self
+
+    async def __anext__(self) -> AgentEvent:
+        """
+        The next step, as it ends, or the Answer's start, or the next piece of its text.
+
+        Raises:
+            OpenSearchException: OpenSearch fails a Search
+            OllamaModelNotFound: Ollama does not have the question's model
+            OllamaOutputUnusable: A judgement or the Rephrased question does not match its schema
+            OllamaException: Ollama does not answer, or fails, at any step
+        """
+        if self._reader is None:
+            self._reader = asyncio.create_task(self._read_graph_stream())
+        while not self._pending:
+            received = await self._received.get()
+            if received is None:
+                self._ended = True
+                raise StopAsyncIteration
+            if isinstance(received, Exception):
+                raise received
+            mode, data = received
+            if mode == "values":
+                self._state = data
+                self._pending.extend(data["steps"][self._steps_sent :])
+                self._steps_sent = len(data["steps"])
+            else:
+                self._pending.append(data)
+        return self._pending.popleft()
+
+    async def _read_graph_stream(self) -> None:
+        """Read the graph's stream until it ends, or fails, or the task is cancelled."""
+        try:
+            async for mode_and_data in self._graph_stream:
+                self._received.put_nowait(mode_and_data)
+        except Exception as e:
+            self._received.put_nowait(e)
+        else:
+            self._received.put_nowait(None)
+
+    @property
+    def run(self) -> AgentRun:
+        """The run, once every event has been read: the Answer, with the steps the agent took and its Searches."""
+        if not self._ended or self._state is None:
+            raise RuntimeError("The agent's run has not ended")
+        return _run_of(self._state)
+
+    async def aclose(self) -> None:
+        """
+        Stop the graph, should it still run, which cancels its step that runs, such as the Answer's generation, and wait
+        until it has stopped, so that nothing of the run outlives its stream. Even when the caller is cancelled meanwhile,
+        as Starlette cancels it again at each await, whose cancellation is raised once the graph has stopped.
+        """
+        if self._reader is None:
+            return
+        self._reader.cancel()
+        cancelled: asyncio.CancelledError | None = None
+        while not self._reader.done():
+            try:
+                await asyncio.wait([self._reader])
+            except asyncio.CancelledError as e:
+                cancelled = e
+        if cancelled is not None:
+            raise cancelled
 
 
 class AgenticRAGService:
@@ -401,21 +585,29 @@ class AgenticRAGService:
         context = Context(
             self.opensearch_client, self.embeddings_client, self.ollama_client, request, history, self.tracer, trace
         )
-        initial: AgentState = {
-            "question": request.query,
-            "query": request.query,
-            "messages": [],
-            "retrieval_attempts": 0,
-            "in_scope": False,
-            "relevant": False,
-            "steps": [],
-            "answer": None,
-        }
-        state = await self.graph.ainvoke(initial, context=context)
-        answer: WrittenAnswer = state["answer"]
-        return AgentRun(
-            answer,
-            reasoning_steps=state["steps"],
-            retrieval_attempts=state["retrieval_attempts"],
-            search_query=state["question"],
+        return _run_of(await self.graph.ainvoke(_initial_state(request), context=context))
+
+    def stream(self, request: AskRequest, history: list[dict[str, str]], trace: RequestTrace | None) -> AgentRunStream:
+        """
+        The agent's run for the question, as ask runs it, streamed: each step as it ends, then the Answer's start, then
+        each piece of its text as the model writes it, or a refusal's text in one piece, then the run. Not in the course,
+        whose agent does not stream (README.md). Nothing runs until the first event is asked for.
+
+        Args:
+            request: The question, as written, with its settings
+            history: The Conversation's earlier questions and Answers, as user and assistant messages, none for its first
+                question
+            trace: The question's trace, which each step is a span or a generation of, None when tracing is off
+        """
+        context = Context(
+            self.opensearch_client,
+            self.embeddings_client,
+            self.ollama_client,
+            request,
+            history,
+            self.tracer,
+            trace,
+            streams_answer=True,
         )
+        # The state after each step, whose new steps are sent, and what the steps write to the stream: the Answer's.
+        return AgentRunStream(self.graph.astream(_initial_state(request), context=context, stream_mode=["values", "custom"]))

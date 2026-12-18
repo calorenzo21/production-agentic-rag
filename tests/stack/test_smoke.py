@@ -527,6 +527,57 @@ def test_a_real_question_plainly_out_of_scope_is_refused_by_the_agent_without_a_
     assert [step["step"] for step in answer["reasoning_steps"]] == ["scope"], answer
 
 
+@pytest.fixture(scope="module")
+def agents_stream(conversations_started: set[str]) -> list[dict]:
+    """
+    The events of agents_answer's question, through /stream-agentic, the interface's endpoint with the agent on, from the
+    native Ollama with OLLAMA_MODEL, as long as its five generations at most may wait for Ollama, OLLAMA_TIMEOUT each by
+    default, each the JSON its data holds, in the order they came. Its Conversation is deleted once the checks are done.
+    """
+    _, title = oldest_paper()
+    question = {"query": f"What does the paper '{title}' propose?"}
+    response = httpx.post("http://localhost:8000/api/v1/stream-agentic", json=question, timeout=5 * 300)
+
+    assert response.status_code == 200, response.text
+    sent = [json.loads(event.removeprefix("data: ")) for event in response.text.split("\n\n") if event]
+    conversations_started.update(event["conversation_id"] for event in sent if "conversation_id" in event)
+    return sent
+
+
+def test_a_real_question_streamed_by_the_agent_sends_its_steps_then_streams_events_ending_with_the_final_one(
+    agents_stream: list[dict],
+) -> None:
+    steps = [event for event in agents_stream if "step" in event]
+    first, *pieces, final = agents_stream[len(steps) :]
+
+    # Each step before /stream's events, the scope judgement first.
+    assert agents_stream[: len(steps)] == steps
+    assert steps[0]["step"] == "scope", agents_stream
+    assert {"sources", "chunks_used", "search_mode", "search_query", "conversation_id", "trace_id"} <= first.keys(), first
+    assert pieces, agents_stream
+    assert all(piece.keys() == {"chunk"} for piece in pieces), pieces
+    assert (final.get("done"), final.get("answer")) == (True, "".join(piece["chunk"] for piece in pieces)), final
+    # Saved, with the steps it sent.
+    [saved] = httpx.get(f"{CONVERSATIONS}/{first['conversation_id']}", timeout=10).json()["answers"]
+    assert (saved["agentic"], saved["reasoning_steps"]) == (True, steps)
+
+
+def test_the_agents_real_streamed_question_is_traced_in_langfuse_under_the_trace_id_its_first_event_carried(
+    agents_stream: list[dict],
+) -> None:
+    [first] = [event for event in agents_stream if "sources" in event]
+    assert re.fullmatch(r"[0-9a-f]{32}", first["trace_id"] or ""), first
+
+    trace = traced_by_id(first["trace_id"], "guardrail_validation", "answer_save")
+
+    root = root_of(trace)
+    assert (root["name"], root["sessionId"], json.loads(root["output"])["answer"]) == (
+        "agentic_rag_request",
+        first["conversation_id"],
+        agents_stream[-1]["answer"],
+    )
+
+
 def test_the_api_lists_the_papers_rag_db_holds() -> None:
     response = httpx.get("http://localhost:8000/api/v1/papers/", params={"limit": 100}, timeout=10)
 

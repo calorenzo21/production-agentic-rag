@@ -105,11 +105,11 @@ class FakeOllama:
     request, as the structured output the request asks for, or else as text, whole, or streamed in its pieces, one JSON
     line each, then a line that says it is done, or the structured output the test chose whole, such as a judgement's.
     Any model writes it but those the test says Ollama lacks, so that a test of a question need not say which models
-    Ollama has. Through /api/tags, it lists only the models the test says it has,
-    and through /api/show, it tells each one's capabilities, which the test chose, but for a model it lacks. It fails the
-    next requests, or every request, or those to one path, once the test says so, though /api/version only when it is
-    down, until the test says it recovers, breaks off or stalls every stream once the test says so, and keeps the body of
-    each chat request it received. With a message written whole, and in the last line of a streamed one, it reports how
+    Ollama has. Through /api/tags, it lists only the models the test says it has, and through /api/show, it tells each
+    one's capabilities, which the test chose, or completion alone for any other model, but for a model it lacks. It fails
+    the next requests, or every request, or those to one path, once the test says so, though /api/version only when it
+    is down, until the test says it recovers, breaks off or stalls every stream once the test says so, and keeps the body
+    of each chat request it received. With a message written whole, and in the last line of a streamed one, it reports how
     many tokens the model read and wrote, as the native Ollama does, the counts the test chose for that request, or else
     the same for every request.
     """
@@ -240,11 +240,14 @@ class FakeOllama:
         return httpx.Response(200, json={"models": [{"name": model, "model": model} for model in self.listed]})
 
     def _show(self, request: httpx.Request) -> httpx.Response:
-        """What Ollama answers /api/show with: a model's capabilities, among details the fake leaves out."""
+        """
+        What Ollama answers /api/show with: a model's capabilities, among details the fake leaves out, those the test chose,
+        or completion alone for a model the test did not list, as any model writes.
+        """
         model = json.loads(request.content)["model"]
-        if model not in self.listed or model in self.lacking:
+        if model in self.lacking:
             return _not_found(model)
-        return httpx.Response(200, json={"capabilities": list(self.listed[model])})
+        return httpx.Response(200, json={"capabilities": list(self.listed.get(model, ("completion",)))})
 
     def _chat(self, request: httpx.Request) -> httpx.Response:
         """What Ollama answers /api/chat with: the message the model wrote, whole, or streamed in its pieces."""
