@@ -175,7 +175,7 @@ async def ask_question(
     # the question's trace starts, as its session (README.md).
     conversation_id = request.conversation_id or uuid4()
 
-    with rag_tracer.trace_request(request, conversation_id) as trace:
+    with rag_tracer.trace_request(request, conversation_id, endpoint="ask") as trace:
         # Unlike the course's, it checks neither OpenSearch's health nor Ollama's before each question: a failure of either
         # tells instead. And no response holds the exception's text, which the course's 500 does (README.md).
         try:
@@ -282,7 +282,7 @@ async def ask_question_stream(
     # The trace's context ends it as an error when a failure leaves it, which before the stream opens is an HTTP status's.
     # Langfuse gives a trace no end of its own, so the stream, which runs once the context is left, ends it itself, where
     # the course's runs within it (README.md).
-    with rag_tracer.trace_request(request, conversation_id) as trace:
+    with rag_tracer.trace_request(request, conversation_id, endpoint="stream") as trace:
         try:
             # Check exact cache first, as /ask does, for a Conversation's first question alone, and before the stream
             # opens, so that a hit's Answer is saved before its first event, and a failure to save it answers with an

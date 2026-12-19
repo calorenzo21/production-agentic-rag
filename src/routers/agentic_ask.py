@@ -42,7 +42,7 @@ async def ask_agentic(
     conversation_id = request.conversation_id or uuid4()
 
     # As /ask's, its trace ends as an error when a failure leaves it, with the failure's status and message (README.md).
-    with rag_tracer.trace_request(request, conversation_id, name="agentic_rag_request") as trace:
+    with rag_tracer.trace_request(request, conversation_id, endpoint="ask-agentic") as trace:
         # Unlike the course's, which answers 500 with the exception's text, whatever the failure, it fails as /ask does,
         # and saves nothing (README.md).
         try:
@@ -110,7 +110,7 @@ async def stream_agentic(
     # The stream opens once the Conversation and the model are checked, so that those two failures answer with an HTTP
     # status, as /stream's do, and the steps that take most of a question's time are sent as each ends. The trace's
     # context ends it as an error when a failure leaves it, before the stream opens, and the stream ends it otherwise.
-    with rag_tracer.trace_request(request, conversation_id, name="agentic_rag_request") as trace:
+    with rag_tracer.trace_request(request, conversation_id, endpoint="stream-agentic") as trace:
         try:
             with rag_tracer.trace_history(trace, request.conversation_id) as history_span:
                 history = await read_history(database, request.conversation_id, settings.ollama_history_answers)
