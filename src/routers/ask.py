@@ -125,6 +125,7 @@ async def _answer_from_cache(
         conversation_id,
         text=cached_response.answer,
         sources=cached_response.sources,
+        chunks_used=cached_response.chunks_used,
         search_mode=cached_response.search_mode,
         search_query=request.query,
     )
@@ -231,6 +232,7 @@ async def ask_question(
                     conversation_id,
                     text=text,
                     sources=sources,
+                    chunks_used=len(chunks),
                     search_mode=search_mode,
                     search_query=search_query,
                 )
@@ -322,6 +324,7 @@ async def ask_question_stream(
                         conversation_id,
                         text=text,
                         sources=sources,
+                        chunks_used=0,
                         search_mode=search_mode,
                         search_query=search_query,
                     )
@@ -403,6 +406,7 @@ async def ask_question_stream(
                     conversation_id,
                     text=reply.text,
                     sources=sources,
+                    chunks_used=len(chunks),
                     search_mode=search_mode,
                     search_query=search_query,
                 )

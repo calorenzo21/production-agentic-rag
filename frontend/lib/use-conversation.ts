@@ -5,6 +5,7 @@ import {
   type Question,
   type ReasoningStep,
   type SavedAnswer,
+  type SearchMode,
   type Source,
   getConversation,
   isConversationGone,
@@ -22,6 +23,8 @@ export type Answer = {
   text: string;
   /** The Papers it was written from, best first, which come before its text. */
   sources: Source[];
+  /** How its Search ran, which comes with its Sources, or none when no Search ran, as for the agent's refusal. */
+  search?: Search;
   /** The steps the agent took, as they arrive before its Sources, or none when it was written without the agent. */
   steps?: ReasoningStep[];
 } & (
@@ -29,6 +32,24 @@ export type Answer = {
   /** Failed before it was complete, with the API's fixed message when the API told why. */
   | { state: "failed"; error: string }
 );
+
+/** How an Answer's Search ran, and how many Chunks the Answer was written from. */
+export interface Search {
+  mode: SearchMode;
+  /** Whether the question asked for a Search by words and meaning, so that `bm25` tells of a fallback to words alone. */
+  useHybrid: boolean;
+  /** None for an Answer saved before the API saved how many Chunks it used. */
+  chunksUsed: number | null;
+}
+
+/** How the Answer's Search ran, as the API reports it, or none when no Search ran, whose mode the API reports as null. */
+function searchOf(
+  mode: SearchMode | null,
+  useHybrid: boolean,
+  chunksUsed: number | null,
+): Search | undefined {
+  return mode === null ? undefined : { mode, useHybrid, chunksUsed };
+}
 
 /** What the researcher is shown when an Answer could not be completed and the API did not tell why. */
 const incomplete = "The Answer could not be completed.";
@@ -113,7 +134,15 @@ export function useConversation(onChange: () => void) {
           enter(placedIn);
           onChange();
         } else if ("sources" in event) {
-          update((answer) => ({ ...answer, sources: event.sources }));
+          update((answer) => ({
+            ...answer,
+            sources: event.sources,
+            search: searchOf(
+              event.search_mode,
+              question.use_hybrid,
+              event.chunks_used,
+            ),
+          }));
         } else {
           update((answer) => ({
             ...answer,
@@ -192,6 +221,11 @@ export function useConversation(onChange: () => void) {
       searchQuery: answer.search_query,
       text: answer.text,
       sources: answer.sources,
+      search: searchOf(
+        answer.search_mode,
+        answer.use_hybrid,
+        answer.chunks_used,
+      ),
       steps: answer.reasoning_steps ?? undefined,
       state: "done",
     }));

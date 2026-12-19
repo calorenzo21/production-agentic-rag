@@ -3,6 +3,7 @@ import { AnswerText } from "./answer-text";
 import { CopyButton } from "./copy-button";
 import { CuratorAvatar } from "./curator-avatar";
 import { ResearcherAvatar } from "./researcher-avatar";
+import { SearchNote } from "./search-note";
 import { SourceList } from "./source-list";
 import { StepList } from "./step-list";
 
@@ -48,6 +49,7 @@ export function AnswerView({ answer }: { answer: Answer }) {
               </p>
             )}
           </div>
+          {answer.search && <SearchNote search={answer.search} />}
           {answer.sources.length > 0 && <SourceList sources={answer.sources} />}
           {answer.state === "done" && (
             <div className="mt-3">

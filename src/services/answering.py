@@ -142,14 +142,15 @@ async def save_answer(
     *,
     text: str,
     sources: list[Source],
+    chunks_used: int,
     search_mode: str | None,
     search_query: str,
     reasoning_steps: Sequence[ReasoningStep] | None = None,
 ) -> None:
     """
-    Save the Answer to the question, with what it was written with, in the Conversation the question continues, or, when
-    it gave none, in a new one of that id, which is saved with it. An Answer the agent wrote comes with its steps, as
-    /ask-agentic returns them, and no other does.
+    Save the Answer to the question, with what it was written with, how many Chunks included, in the Conversation the
+    question continues, or, when it gave none, in a new one of that id, which is saved with it. An Answer the agent wrote
+    comes with its steps, as /ask-agentic returns them, and no other does.
     """
     answer = Answer(
         question=request.query,
@@ -161,6 +162,7 @@ async def save_answer(
         use_hybrid=request.use_hybrid,
         categories=request.categories,
         search_mode=search_mode,
+        chunks_used=chunks_used,
         agentic=reasoning_steps is not None,
         reasoning_steps=None if reasoning_steps is None else [step.model_dump() for step in reasoning_steps],
     )

@@ -36,6 +36,9 @@ export interface Source {
   pdf_url: string;
 }
 
+/** How a Search matched: by words and meaning, `hybrid`, or by words alone, `bm25`. */
+export type SearchMode = "hybrid" | "bm25";
+
 /** A question, as /stream and /stream-agentic take it. */
 export interface Question {
   query: string;
@@ -82,13 +85,20 @@ interface InConversation {
 }
 
 /**
- * An event of /stream or /stream-agentic: with the agent, each of its steps first, then the Sources, then each piece of
- * the Answer's text, then the whole Answer once it is saved, or an error with the API's fixed message. When no Chunk
- * matches, /stream sends a single final event that carries what the first would.
+ * An event of /stream or /stream-agentic: with the agent, each of its steps first, then the Sources, with how the Search
+ * matched and how many Chunks the Answer is written from, then each piece of the Answer's text, then the whole Answer
+ * once it is saved, or an error with the API's fixed message. When no Chunk matches, /stream sends a single final event
+ * that carries the Conversation's id and the question the Search used, as the first does, but not how it matched.
  */
 export type AnswerEvent =
   | ReasoningStep
-  | ({ sources: Source[] } & InConversation)
+  | ({
+      sources: Source[];
+      /** How many Chunks the Answer is written from. */
+      chunks_used: number;
+      /** Null when no Search ran, as for the agent's refusal of an Out-of-scope question. */
+      search_mode: SearchMode | null;
+    } & InConversation)
   | { chunk: string }
   | ({ answer: string; done: true } & Partial<InConversation>)
   | { error: string };
@@ -161,6 +171,12 @@ export interface SavedAnswer {
   text: string;
   /** Its Sources as they were shown. */
   sources: Source[];
+  /** Whether it asked for a Search by words and meaning, rather than by words alone. */
+  use_hybrid: boolean;
+  /** How its Search matched, or null when no Search ran, as for the agent's refusal of an Out-of-scope question. */
+  search_mode: SearchMode | null;
+  /** How many Chunks it was written from, or null when it was saved before the API saved that. */
+  chunks_used: number | null;
   /** The steps the agent took, or null when the agent did not write it. */
   reasoning_steps: ReasoningStep[] | null;
 }
