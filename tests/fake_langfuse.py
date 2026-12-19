@@ -33,6 +33,8 @@ OTLP_PATH = "/api/public/otel/v1/traces"
 # its value encoded as JSON.
 OBSERVATION_METADATA = "langfuse.observation.metadata."
 TRACE_METADATA = "langfuse.trace.metadata."
+# The attribute that holds its trace's tags, a list of strings.
+TRACE_TAGS = "langfuse.trace.tags"
 
 
 class Failure(Enum):
@@ -63,10 +65,11 @@ class Observation:
     status_message: str | None = None
     model: str | None = None
     usage: Any = None
-    # What the SDK's propagation of attributes wrote into it: its trace's session, user and metadata.
+    # What the SDK's propagation of attributes wrote into it: its trace's session, user, metadata and tags.
     session_id: str | None = None
     user_id: str | None = None
     trace_metadata: dict[str, Any] = field(default_factory=dict)
+    tags: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -323,6 +326,7 @@ def _observation(span: Any) -> Observation:
         session_id=attributes.get("session.id"),
         user_id=attributes.get("user.id"),
         trace_metadata=_metadata(attributes, TRACE_METADATA),
+        tags=attributes.get(TRACE_TAGS, []),
     )
 
 

@@ -20,7 +20,7 @@ logger = logging.getLogger(__name__)
 class RequestTrace:
     """
     A question's trace: its root span, and the OpenTelemetry context the SDK's propagation of attributes built as the root
-    span started, which holds the trace's session and metadata, so that every span started in it carries them.
+    span started, which holds the trace's session, metadata and tags, so that every span started in it carries them.
     """
 
     root: LangfuseSpan
@@ -35,8 +35,8 @@ class RequestTrace:
 @contextmanager
 def _in_context_of(trace: RequestTrace) -> Iterator[None]:
     """
-    Within the trace's context, so that what starts there carries the trace's session and metadata, wherever it starts,
-    as in a stream, which runs once the context it was opened in is left.
+    Within the trace's context, so that what starts there carries the trace's session, metadata and tags, wherever it
+    starts, as in a stream, which runs once the context it was opened in is left.
     """
     token = otel_context.attach(trace.context)
     try:
@@ -86,8 +86,8 @@ class LangfuseTracer:
         else:
             logger.info("Langfuse tracing disabled or missing credentials")
 
-    # Unlike the course's, the trace has no user, and the agent's questions are traced by the same tracer, where the
-    # course's agent calls methods the rewritten tracing client does not have (README.md).
+    # Unlike the course's, the trace has no user, it has tags, and the agent's questions are traced by the same tracer,
+    # where the course's agent calls methods the rewritten tracing client does not have (README.md).
     @contextmanager
     def trace_rag_request(
         self,
@@ -95,6 +95,7 @@ class LangfuseTracer:
         session_id: str | None = None,
         metadata: dict[str, Any] | None = None,
         name: str = "rag_request",
+        tags: list[str] | None = None,
     ) -> Iterator[RequestTrace | None]:
         """
         Context manager for tracing a RAG request.
@@ -103,6 +104,7 @@ class LangfuseTracer:
         :param session_id: Optional session identifier
         :param metadata: Additional metadata to attach to the trace, which every span of it carries
         :param name: The trace's name, its root span's: rag_request for /ask and /stream, agentic_rag_request for the agent
+        :param tags: The trace's tags, which every span of it carries, such as the endpoint that answered the question
         :returns: Trace if Langfuse is enabled, None otherwise
         """
         if not self.client:
@@ -113,10 +115,10 @@ class LangfuseTracer:
         # The course's catches any exception raised inside the traced request too, an HTTPException included, then
         # yields again, which Python turns into a RuntimeError, so the client gets a bare 500 (README.md).
         try:
-            # The session and the metadata are set as the root span starts, within the SDK's propagation of attributes,
-            # whose context every other span of the trace starts in, as Langfuse copies nothing from a trace to its spans.
-            # No span is made current, as one held across a stream's yield logs a detach error (README.md).
-            with propagate_attributes(session_id=session_id, metadata=metadata):
+            # The session, the metadata and the tags are set as the root span starts, within the SDK's propagation of
+            # attributes, whose context every other span of the trace starts in, as Langfuse copies nothing from a trace
+            # to its spans. No span is made current, as one held across a stream's yield logs a detach error (README.md).
+            with propagate_attributes(session_id=session_id, metadata=metadata, tags=tags):
                 root = self.client.start_observation(name=name, input={"query": query})
                 trace: RequestTrace | None = RequestTrace(root=root, context=otel_context.get_current())
         except Exception as e:
