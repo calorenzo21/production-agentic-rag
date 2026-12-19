@@ -1,5 +1,11 @@
 import { vi } from "vitest";
-import type { ModelList, ReasoningStep, SavedAnswer, Source } from "@/lib/api";
+import type {
+  ModelList,
+  ReasoningStep,
+  SavedAnswer,
+  SearchMode,
+  Source,
+} from "@/lib/api";
 
 /** What the API returns when it fails, with its fixed message. */
 export interface Failure {
@@ -51,15 +57,23 @@ export class FakeStream {
   }
 
   /**
-   * The first event, with the Sources, the question the Search used, the question as written unless the test gives the
-   * standalone question it was rewritten into, and the Conversation's id, and with the agent the trace's id.
+   * The first event, with the Sources, how many Chunks the Answer is written from, one for each Source unless the test
+   * gives another number, and the Search mode, the one the question asked for unless the test gives another, as when the
+   * Search fell back to words alone. Then the question the Search used, the question as written unless the test gives
+   * the standalone question it was rewritten into, and the Conversation's id, and with the agent the trace's id.
    */
-  start(sources: Source[] = [], searchQuery?: string) {
+  start(sources: Source[] = [], search: Search = {}) {
+    const question = this.questions.at(-1);
     this.send({
       sources,
-      chunks_used: sources.length,
-      search_mode: "hybrid",
-      ...this.conversation(searchQuery),
+      chunks_used: search.chunksUsed ?? sources.length,
+      search_mode:
+        search.searchMode === undefined
+          ? question?.use_hybrid
+            ? "hybrid"
+            : "bm25"
+          : search.searchMode,
+      ...this.conversation(search.searchQuery),
       ...(this.paths.at(-1) === streamAgenticPath && { trace_id: traceId }),
     });
   }
@@ -81,11 +95,19 @@ export class FakeStream {
   }
 
   /** A whole Answer, from its Sources to its final event, in a single read, as a short one may arrive. */
-  answer(text: string, sources: Source[] = [], searchQuery?: string) {
+  answer(text: string, sources: Source[] = [], search: Search = {}) {
     this.together = [];
-    this.start(sources, searchQuery);
+    this.start(sources, search);
     this.write(text);
     this.finish();
+  }
+
+  /**
+   * The agent's refusal of an Out-of-scope question, once its scope judgement is sent: a first event without Sources,
+   * Chunks or Search mode, as no Search ran, then its text in one piece, then the final event.
+   */
+  refuse(text: string) {
+    this.answer(text, [], { searchMode: null, chunksUsed: 0 });
   }
 
   /**
@@ -154,15 +176,32 @@ export class FakeStream {
   }
 }
 
+/** How the Search of an Answer the test writes ran, where it differs from what the question asked for. */
+interface Search {
+  /** The question the Search used, as the standalone question a follow-up was rewritten into. */
+  searchQuery?: string;
+  /** How it matched, or null when no Search ran. */
+  searchMode?: SearchMode | null;
+  /** How many Chunks the Answer is written from. */
+  chunksUsed?: number;
+}
+
 const someModels: ModelList = {
   default: "llama3.2:1b",
   models: ["llama3.2:1b", "qwen2.5:7b"],
 };
 
-/** An Answer a Conversation holds, with the steps the agent took when the agent wrote it. */
-export type FakeAnswer = Omit<SavedAnswer, "reasoning_steps"> & {
-  reasoning_steps?: ReasoningStep[];
-};
+/**
+ * An Answer a Conversation holds, with the steps the agent took when the agent wrote it. Unless the test gives them, it
+ * asked for a Search by words and meaning, which matched so, and was written from a Chunk for each of its Sources.
+ */
+export type FakeAnswer = Omit<
+  SavedAnswer,
+  "reasoning_steps" | "use_hybrid" | "search_mode" | "chunks_used"
+> &
+  Partial<Pick<SavedAnswer, "use_hybrid" | "search_mode" | "chunks_used">> & {
+    reasoning_steps?: ReasoningStep[];
+  };
 
 /** A Conversation the API holds, with its Answers in order, from which its listing comes. */
 export interface FakeConversation {
@@ -259,14 +298,15 @@ function opened({ id, answers }: FakeConversation) {
     id,
     started_at: startedAt,
     answers: answers.map((answer) => ({
+      use_hybrid: true,
+      search_mode: "hybrid",
+      chunks_used: answer.sources.length,
       ...answer,
       agentic: answer.reasoning_steps !== undefined,
       reasoning_steps: answer.reasoning_steps ?? null,
       model: "llama3.2:1b",
       top_k: 3,
-      use_hybrid: true,
       categories: null,
-      search_mode: "hybrid",
       saved_at: savedAt,
     })),
   };

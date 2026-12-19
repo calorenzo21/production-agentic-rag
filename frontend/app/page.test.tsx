@@ -144,6 +144,50 @@ const aboutAttention: FakeConversation = {
   ],
 };
 
+/**
+ * Four Answers, each searched otherwise: by words and meaning, by words alone after asking for words and meaning,
+ * by words and meaning before the API saved how many Chunks an Answer used, and not at all, by the agent's refusal.
+ */
+const searchedFourWays: FakeConversation = {
+  id: "7c2d9e4f-1a3b-4c5d-8e6f-0a9b8c7d6e5f",
+  answers: [
+    {
+      question: "What are transformers?",
+      search_query: "What are transformers?",
+      text: "Transformers replace recurrence with attention [arXiv:1706.03762].",
+      sources: [attention],
+      search_mode: "hybrid",
+      chunks_used: 3,
+    },
+    {
+      question: "And BERT?",
+      search_query: "How does BERT use attention?",
+      text: "BERT attends in both directions [arXiv:1810.04805].",
+      sources: [bert],
+      use_hybrid: true,
+      search_mode: "bm25",
+      chunks_used: 2,
+    },
+    {
+      question: "And T5?",
+      search_query: "How does T5 use attention?",
+      text: "T5 casts every task as text [arXiv:1910.10683].",
+      sources: [t5],
+      search_mode: "hybrid",
+      chunks_used: null,
+    },
+    {
+      question: "How do I bake sourdough bread?",
+      search_query: "How do I bake sourdough bread?",
+      text: "I apologize, but I can only help with questions about academic research papers.",
+      sources: [],
+      search_mode: null,
+      chunks_used: 0,
+      reasoning_steps: [{ step: "scope", score: 4, in_scope: false }],
+    },
+  ],
+};
+
 function conversationList() {
   return screen.getByRole("complementary", { name: "Conversations" });
 }
@@ -194,6 +238,13 @@ function stepsShown(answer: HTMLElement) {
         .getAllByRole("listitem")
         .map((step) => step.textContent)
     : null;
+}
+
+/** How the Answer says its Search matched and how many Chunks it used, or null when it says nothing of it. */
+function searchShown(answer: HTMLElement) {
+  return (
+    within(answer).queryByRole("note", { name: "Search" })?.textContent ?? null
+  );
 }
 
 /** Wait until the Answer being written is complete, when Send takes Stop's place again. */
@@ -1002,7 +1053,7 @@ test("a follow-up shows the standalone question it was searched with", async () 
   followUp.answer(
     "Attention costs grow with the square of the length.",
     [attention],
-    "What are the limitations of transformers?",
+    { searchQuery: "What are the limitations of transformers?" },
   );
 
   expect(
@@ -1227,7 +1278,7 @@ test("the agent's refusal of an Out-of-scope question shows without Sources", as
   await ask(user, "How do I bake sourdough bread?");
   // The refusal's text arrives in one piece, after a first event without Sources.
   stream.step({ step: "scope", score: 4, in_scope: false });
-  stream.answer(
+  stream.refuse(
     "I apologize, but I can only help with questions about academic research papers in Computer Science, Artificial " +
       "Intelligence, and Machine Learning from arXiv.\n\nYour question: 'How do I bake sourdough bread?'",
   );
@@ -1334,4 +1385,102 @@ test("opening the Conversation the researcher is in leaves its Answer being writ
   expect(theAnswers().getAllByRole("article", { name: "Answer" })).toHaveLength(
     3,
   );
+});
+
+test.each([
+  ["on", "/api/v1/stream-agentic"],
+  ["off", "/api/v1/stream"],
+])(
+  "with the Agent switch %s, an Answer streamed through %s shows its Search mode and how many Chunks it used",
+  async (agent, path) => {
+    const stream = new FakeStream();
+    fakeApi({ stream });
+    const user = userEvent.setup();
+    render(<Page />);
+    await openSettings(user);
+    if (agent === "off") await user.click(agentSwitch());
+
+    await ask(user, "What are transformers?");
+    // Three Chunks, two of them from the same Paper.
+    stream.answer(
+      "Transformers replace recurrence with attention [arXiv:1706.03762].",
+      [attention, bert],
+      { chunksUsed: 3 },
+    );
+    await untilWritten();
+
+    expect(stream.paths).toEqual([path]);
+    expect(searchShown(await theAnswer())).toBe(
+      "Searched by words and meaning · 3 Chunks used",
+    );
+  },
+);
+
+test("an Answer whose Search by words and meaning fell back to words alone says so, unlike one asked by words alone", async () => {
+  const fellBack = new FakeStream();
+  const byWordsAlone = new FakeStream();
+  fakeApi({ stream: [fellBack, byWordsAlone] });
+  const user = userEvent.setup();
+  render(<Page />);
+
+  await ask(user, "What are transformers?");
+  // By words alone, though the question asked for words and meaning, as when Jina fails.
+  fellBack.answer(
+    "Transformers replace recurrence [arXiv:1706.03762].",
+    [attention],
+    {
+      searchMode: "bm25",
+    },
+  );
+  await untilWritten();
+  await openSettings(user);
+  await user.click(
+    screen.getByRole("switch", { name: "Search by words and meaning" }),
+  );
+  await ask(user, "And BERT?");
+  byWordsAlone.answer("BERT attends both ways [arXiv:1810.04805].", [bert]);
+  await untilWritten();
+
+  const [first, second] = theAnswers().getAllByRole("article", {
+    name: "Answer",
+  });
+  expect(searchShown(first)).toBe("Fell back to words alone · 1 Chunk used");
+  expect(searchShown(second)).toBe("Searched by words alone · 1 Chunk used");
+});
+
+test("the agent's refusal of an Out-of-scope question shows neither a Search mode nor Chunks used, as no Search ran", async () => {
+  const stream = new FakeStream();
+  fakeApi({ stream });
+  const user = userEvent.setup();
+  render(<Page />);
+
+  await ask(user, "How do I bake sourdough bread?");
+  stream.step({ step: "scope", score: 4, in_scope: false });
+  stream.refuse(
+    "I apologize, but I can only help with questions about academic research papers in Computer Science, Artificial " +
+      "Intelligence, and Machine Learning from arXiv.",
+  );
+  await untilWritten();
+
+  const answer = await theAnswer();
+  expect(answer).toHaveTextContent("I apologize");
+  expect(searchShown(answer)).toBeNull();
+});
+
+test("a reopened Conversation shows each Answer's Search mode and Chunks used, and the Search mode alone for an Answer saved without them", async () => {
+  fakeApi({ conversations: [searchedFourWays] });
+  const user = userEvent.setup();
+  render(<Page />);
+
+  await openConversation(user, "What are transformers?");
+
+  await untilShown(4);
+  expect(
+    theAnswers().getAllByRole("article", { name: "Answer" }).map(searchShown),
+  ).toEqual([
+    "Searched by words and meaning · 3 Chunks used",
+    "Fell back to words alone · 2 Chunks used",
+    "Searched by words and meaning",
+    null,
+  ]);
 });
