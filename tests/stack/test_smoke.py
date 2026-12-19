@@ -60,7 +60,7 @@ def connect(user: str, password: str, database: str) -> None:
     psycopg2.connect(host="localhost", port=5432, user=user, password=password, dbname=database).close()
 
 
-# The Langfuse v3 server and the services the course's Week 7 adds for it (ADR 0007).
+# Langfuse's v4 server and the services the course's Week 7 adds for its v3 server (ADRs 0007 and 0009).
 LANGFUSE_SERVICES = {"langfuse", "langfuse-worker", "clickhouse", "langfuse-postgres", "langfuse-redis", "langfuse-minio"}
 
 
@@ -283,27 +283,45 @@ def test_the_real_question_asked_again_gets_its_answer_word_for_word_from_the_ca
     assert {**answer_again, "conversation_id": None} == {**real_answer, "conversation_id": None}
 
 
-def traced_question(answer: dict) -> dict | None:
+def observations(**filters: str | bool) -> list[dict]:
     """
-    The trace of the question that got the Answer, in its Conversation's session, read through Langfuse's public API with
-    the project's keys, with its observations, once Langfuse holds its end, which says whether it was a hit. None until
-    then.
+    The observations Langfuse holds that match the filters, with their input, output, metadata, model and usage, read with
+    the project's keys through the v4 server's observations' endpoint, as it answers 404 to /api/public/traces, following
+    its cursor through every page, any of which may be empty while a cursor follows.
     """
     keys = (ENV["LANGFUSE__PUBLIC_KEY"], ENV["LANGFUSE__SECRET_KEY"])
-    listed = httpx.get(
-        f"{LANGFUSE_URL}/api/public/traces", params={"sessionId": answer["conversation_id"]}, auth=keys, timeout=10
-    )
-    assert listed.status_code == 200, listed.text
-    for trace in listed.json()["data"]:
-        if trace["input"] == {"query": answer["query"]} and "cache_hit" in (trace["metadata"] or {}):
-            whole = httpx.get(f"{LANGFUSE_URL}/api/public/traces/{trace['id']}", auth=keys, timeout=10)
-            assert whole.status_code == 200, whole.text
-            traced: dict = whole.json()
-            return traced
+    query: dict[str, str | bool | int] = {"fields": "core,basic,io,metadata,model,usage", "limit": 100, **filters}
+    found: list[dict] = []
+    with httpx.Client(base_url=LANGFUSE_URL, auth=keys, timeout=10) as langfuse:
+        while True:
+            page = langfuse.get("/api/public/v2/observations", params=query)
+            assert page.status_code == 200, page.text
+            found += page.json()["data"]
+            cursor = page.json()["meta"].get("cursor")
+            if not cursor:
+                return found
+            query["cursor"] = cursor
+
+
+def root_of(trace: list[dict]) -> dict:
+    """The trace's root span, the one of its observations without a parent, which holds its session and its output."""
+    [root] = [observation for observation in trace if observation["parentObservationId"] is None]
+    return root
+
+
+def traced_question(answer: dict) -> list[dict] | None:
+    """
+    The observations of the trace of the question that got the Answer, read by its trace id, once Langfuse holds its root
+    span, in its Conversation's session, which ends with the question as its input and its metadata saying whether it was
+    a hit. None until then. The v4 server returns each input and output as the text the SDK sent, JSON for a dictionary.
+    """
+    for root in observations(sessionId=answer["conversation_id"], isRootObservation=True):
+        if json.loads(root["input"]) == {"query": answer["query"]} and "cache_hit" in (root["metadata"] or {}):
+            return observations(traceId=root["traceId"])
     return None
 
 
-def traced_questions(*answers: dict) -> list[dict]:
+def traced_questions(*answers: dict) -> list[list[dict]]:
     """The traces of the questions that got the Answers, as traced_question reads them, once Langfuse holds them all."""
     # The API's SDK sends them within a second, and Langfuse's worker writes them within seconds more.
     for _ in range(30):
@@ -321,18 +339,21 @@ def test_the_real_question_and_its_hit_are_traced_in_langfuse_each_in_its_conver
 ) -> None:
     written, hit = traced_questions(real_answer, answer_again)
 
-    assert (written["sessionId"], written["userId"], written["metadata"]["cache_hit"]) == (
+    written_root, hit_root = root_of(written), root_of(hit)
+    # Whether the Answer came from the cache, with the Answer, on the trace's root span, which carries its session and no
+    # user, which the v4 server reports as an empty one.
+    assert (written_root["sessionId"], written_root["userId"], written_root["metadata"]["cache_hit"]) == (
         real_answer["conversation_id"],
-        None,
+        "",
         False,
     )
-    assert (hit["sessionId"], hit["metadata"]["cache_hit"], hit["output"]["answer"]) == (
+    assert (hit_root["sessionId"], hit_root["metadata"]["cache_hit"], json.loads(hit_root["output"])["answer"]) == (
         answer_again["conversation_id"],
         True,
         real_answer["answer"],
     )
-    # Langfuse read the tokens the native Ollama counted for the Answer, which the API sends as the SDK v2's usage.
-    [generation] = [observation for observation in written["observations"] if observation["name"] == "llm_generation"]
+    # Langfuse read the tokens the native Ollama counted for the Answer, which the API sends as the SDK's usage details.
+    [generation] = [observation for observation in written if observation["name"] == "llm_generation"]
     assert generation["usageDetails"]["input"] > 0, generation
     assert generation["usageDetails"]["output"] > 0, generation
 
@@ -377,13 +398,14 @@ def test_the_real_follow_up_and_hit_through_stream_are_traced_in_langfuse_each_i
         {"conversation_id": streamed_again[0]["conversation_id"], "query": real_answer["query"]},
     )
 
-    assert (follow_up["metadata"]["cache_hit"], hit["metadata"]["cache_hit"], hit["output"]["answer"]) == (
-        False,
-        True,
-        real_answer["answer"],
-    )
+    follow_up_root, hit_root = root_of(follow_up), root_of(hit)
+    assert (
+        follow_up_root["metadata"]["cache_hit"],
+        hit_root["metadata"]["cache_hit"],
+        json.loads(hit_root["output"])["answer"],
+    ) == (False, True, real_answer["answer"])
     # With the text streamed, and the tokens the native Ollama counted, which the last piece of its stream carries.
-    [generation] = [observation for observation in follow_up["observations"] if observation["name"] == "llm_generation"]
+    [generation] = [observation for observation in follow_up if observation["name"] == "llm_generation"]
     assert generation["output"] == streamed_follow_up[-1]["answer"], generation
     assert generation["usageDetails"]["input"] > 0, generation
     assert generation["usageDetails"]["output"] > 0, generation
@@ -399,6 +421,193 @@ def test_the_api_names_ollama_model_as_the_default_among_the_models_native_ollam
     assert models["default"] == model
     # Ollama has it, as the maintainer pulled it, and it can write an Answer.
     assert model in models["models"], models
+
+
+def ask_the_agent(question: str, conversations_started: set[str]) -> dict:
+    """
+    The agent's Answer to a real question, through /ask-agentic, from the native Ollama with OLLAMA_MODEL, as long as its
+    five generations at most may wait for Ollama, OLLAMA_TIMEOUT each by default. Its Conversation is deleted once the
+    checks are done.
+    """
+    response = httpx.post("http://localhost:8000/api/v1/ask-agentic", json={"query": question}, timeout=5 * 300)
+
+    assert response.status_code == 200, response.text
+    answer: dict = response.json()
+    conversations_started.add(answer["conversation_id"])
+    return answer
+
+
+def oldest_paper() -> tuple[str, str]:
+    """The arXiv ID and the title of the Paper rag_db has held longest, which later Ingestions leave as it is."""
+    oldest = superuser_sql("rag_db", "SELECT arxiv_id || '|' || title FROM papers ORDER BY published_date, arxiv_id LIMIT 1")
+    arxiv_id, title = oldest.split("|", 1)
+    return arxiv_id, title
+
+
+@pytest.fixture(scope="module")
+def agents_answer(conversations_started: set[str]) -> dict:
+    """
+    The agent's Answer to a real question plainly in scope, about the Paper rag_db has held longest, as the model judges
+    the Chunks a question as broad as /ask's finds unsuitable, and the Answer then hangs on the Rephrased question it
+    writes. Its Conversation is deleted once the checks are done.
+    """
+    _, title = oldest_paper()
+    return ask_the_agent(f"What does the paper '{title}' propose?", conversations_started)
+
+
+def test_a_real_question_plainly_in_scope_gets_the_agents_answer_with_papers_rag_db_holds_as_sources_saved_with_its_steps(
+    agents_answer: dict,
+) -> None:
+    arxiv_id, _ = oldest_paper()
+    answer = agents_answer
+
+    assert answer["answer"], answer
+    # Each Source with the PDF link of the Version rag_db holds, the Paper asked about among them.
+    held = set(superuser_sql("rag_db", "SELECT arxiv_id, pdf_url FROM papers").splitlines())
+    sources = {f"{source['arxiv_id']}|{source['pdf_url']}" for source in answer["sources"]}
+    assert arxiv_id in {source["arxiv_id"] for source in answer["sources"]}, answer
+    assert sources <= held
+    assert answer["reasoning_steps"][0]["in_scope"] is True, answer
+    # Saved, with whether the agent wrote it and its steps, which the migration added to the real PostgreSQL.
+    [saved] = httpx.get(f"{CONVERSATIONS}/{answer['conversation_id']}", timeout=10).json()["answers"]
+    assert (saved["agentic"], saved["reasoning_steps"]) == (True, answer["reasoning_steps"])
+
+
+def traced_by_id(trace_id: str, *names: str) -> list[dict]:
+    """
+    The observations of the trace of that id, read by it, once Langfuse holds its root span, which ends last, and an
+    observation of each name.
+    """
+    # The API's SDK sends them within a second, and Langfuse's worker writes them within seconds more.
+    for _ in range(30):
+        trace = observations(traceId=trace_id)
+        if {"agentic_rag_request", *names} <= {observation["name"] for observation in trace}:
+            return trace
+        time.sleep(2)
+
+    raise AssertionError(f"No trace {trace_id} with {names}: {[observation['name'] for observation in trace]}")
+
+
+def test_the_agents_real_question_is_traced_in_langfuse_with_its_generations_under_the_trace_id_it_returned(
+    agents_answer: dict,
+) -> None:
+    # Of 32 hexadecimal characters, the root span's trace id.
+    assert re.fullmatch(r"[0-9a-f]{32}", agents_answer["trace_id"] or ""), agents_answer
+
+    trace = traced_by_id(agents_answer["trace_id"], "guardrail_validation", "document_grading", "llm_generation")
+
+    root = root_of(trace)
+    assert (root["name"], root["sessionId"], json.loads(root["output"])["answer"]) == (
+        "agentic_rag_request",
+        agents_answer["conversation_id"],
+        agents_answer["answer"],
+    )
+    # Langfuse read the tokens the native Ollama counted for the scope judgement, each judgement of the Chunks and the
+    # Answer, which the API sends as the SDK's usage details.
+    generations = [
+        observation
+        for observation in trace
+        if observation["name"] in {"guardrail_validation", "document_grading", "llm_generation"}
+    ]
+    assert all(generation["usageDetails"]["input"] > 0 for generation in generations), generations
+    assert all(generation["usageDetails"]["output"] > 0 for generation in generations), generations
+    # The scope judgement's output, with its score, as the response's first step holds it.
+    [scope] = [observation for observation in trace if observation["name"] == "guardrail_validation"]
+    assert json.loads(scope["output"])["score"] == agents_answer["reasoning_steps"][0]["score"], scope
+
+
+def scores_of(trace_id: str) -> list[dict]:
+    """
+    The scores Langfuse holds for the trace of that id, with their comments, read with the project's keys through the v4
+    server's scores' endpoint, /api/public/v3/scores, as it answers 404 to reading /api/public/scores.
+    """
+    keys = (ENV["LANGFUSE__PUBLIC_KEY"], ENV["LANGFUSE__SECRET_KEY"])
+    query = {"traceId": trace_id, "fields": "details", "limit": 100}
+    response = httpx.get(f"{LANGFUSE_URL}/api/public/v3/scores", params=query, auth=keys, timeout=10)
+    assert response.status_code == 200, response.text
+    scores: list[dict] = response.json()["data"]
+    return scores
+
+
+def test_a_score_sent_through_feedback_for_the_agents_real_question_reaches_langfuse_on_its_trace(
+    agents_answer: dict,
+) -> None:
+    feedback = {"trace_id": agents_answer["trace_id"], "score": 1, "comment": "Sent by make smoke."}
+
+    response = httpx.post("http://localhost:8000/api/v1/feedback", json=feedback, timeout=10)
+
+    assert (response.status_code, response.json()) == (200, {"success": True, "message": "Feedback recorded successfully"})
+    # The API's SDK sends it within a second, and Langfuse's worker writes it within seconds more.
+    for _ in range(30):
+        scores = scores_of(agents_answer["trace_id"])
+        if scores:
+            break
+        time.sleep(2)
+    assert [(score["name"], score["value"], score["comment"]) for score in scores] == [
+        ("user-feedback", 1, "Sent by make smoke.")
+    ]
+
+
+def test_a_real_question_plainly_out_of_scope_is_refused_by_the_agent_without_a_search_or_sources(
+    conversations_started: set[str],
+) -> None:
+    # Scored 40 by llama3.2:1b, where questions such as how long to knead bread score 59, just below the threshold.
+    answer = ask_the_agent("What is a good recipe for chocolate chip cookies?", conversations_started)
+
+    assert answer["answer"].startswith("I apologize, but I can only help with questions about academic research papers"), answer
+    assert (answer["sources"], answer["search_mode"], answer["retrieval_attempts"]) == ([], None, 0), answer
+    assert [step["step"] for step in answer["reasoning_steps"]] == ["scope"], answer
+
+
+@pytest.fixture(scope="module")
+def agents_stream(conversations_started: set[str]) -> list[dict]:
+    """
+    The events of agents_answer's question, through /stream-agentic, the interface's endpoint with the agent on, from the
+    native Ollama with OLLAMA_MODEL, as long as its five generations at most may wait for Ollama, OLLAMA_TIMEOUT each by
+    default, each the JSON its data holds, in the order they came. Its Conversation is deleted once the checks are done.
+    """
+    _, title = oldest_paper()
+    question = {"query": f"What does the paper '{title}' propose?"}
+    response = httpx.post("http://localhost:8000/api/v1/stream-agentic", json=question, timeout=5 * 300)
+
+    assert response.status_code == 200, response.text
+    sent = [json.loads(event.removeprefix("data: ")) for event in response.text.split("\n\n") if event]
+    conversations_started.update(event["conversation_id"] for event in sent if "conversation_id" in event)
+    return sent
+
+
+def test_a_real_question_streamed_by_the_agent_sends_its_steps_then_streams_events_ending_with_the_final_one(
+    agents_stream: list[dict],
+) -> None:
+    steps = [event for event in agents_stream if "step" in event]
+    first, *pieces, final = agents_stream[len(steps) :]
+
+    # Each step before /stream's events, the scope judgement first.
+    assert agents_stream[: len(steps)] == steps
+    assert steps[0]["step"] == "scope", agents_stream
+    assert {"sources", "chunks_used", "search_mode", "search_query", "conversation_id", "trace_id"} <= first.keys(), first
+    assert pieces, agents_stream
+    assert all(piece.keys() == {"chunk"} for piece in pieces), pieces
+    assert (final.get("done"), final.get("answer")) == (True, "".join(piece["chunk"] for piece in pieces)), final
+    # Saved, with the steps it sent.
+    [saved] = httpx.get(f"{CONVERSATIONS}/{first['conversation_id']}", timeout=10).json()["answers"]
+    assert (saved["agentic"], saved["reasoning_steps"]) == (True, steps)
+
+
+def test_the_agents_real_streamed_question_is_traced_in_langfuse_under_the_trace_id_its_first_event_carried(
+    agents_stream: list[dict],
+) -> None:
+    [first] = [event for event in agents_stream if "sources" in event]
+    assert re.fullmatch(r"[0-9a-f]{32}", first["trace_id"] or ""), first
+
+    trace = traced_by_id(first["trace_id"], "guardrail_validation", "answer_save")
+
+    root = root_of(trace)
+    assert (root["name"], root["sessionId"], json.loads(root["output"])["answer"]) == (
+        "agentic_rag_request",
+        first["conversation_id"],
+        agents_stream[-1]["answer"],
+    )
 
 
 def test_the_api_lists_the_papers_rag_db_holds() -> None:
@@ -719,6 +928,28 @@ def test_dashboards_requires_a_login() -> None:
 
 
 LANGFUSE_URL = "http://127.0.0.1:3001"
+
+
+def image_tag(service: str) -> str:
+    """The tag of the image compose.yml runs the service from."""
+    image: str = json.loads(compose("config", "--format", "json").stdout)["services"][service]["image"]
+    return image.rsplit(":", 1)[1]
+
+
+def test_langfuse_runs_the_exact_v4_release_compose_pins_on_clickhouse_26_3() -> None:
+    web, worker = image_tag("langfuse"), image_tag("langfuse-worker")
+
+    health = httpx.get(f"{LANGFUSE_URL}/api/public/health", timeout=10)
+    clickhouse = compose("exec", "-T", "clickhouse", "clickhouse-client", "--query", "SELECT version()").stdout.strip()
+
+    # An exact release that the worker shares, as Langfuse's :3 tags once served a v4 build whose migrations destroyed data.
+    assert re.fullmatch(r"4\.\d+\.\d+", web), web
+    assert worker == web
+    # Which the web runs, as it reports.
+    assert health.status_code == 200, health.text
+    assert health.json()["version"] == web
+    # As the v4 server needs 25.12 or later.
+    assert clickhouse.startswith("26.3."), clickhouse
 
 
 def test_langfuse_refuses_a_sign_up() -> None:

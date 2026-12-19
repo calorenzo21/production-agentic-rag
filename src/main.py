@@ -8,8 +8,9 @@ import uvicorn
 from fastapi import FastAPI
 from src.config import get_settings
 from src.db.factory import make_database
-from src.routers import conversations, hybrid_search, models, papers, ping
+from src.routers import agentic_ask, conversations, feedback, hybrid_search, models, papers, ping
 from src.routers.ask import ask_router, stream_router
+from src.services.agents.factory import make_agentic_rag_service
 from src.services.cache.factory import make_cache_client
 from src.services.embeddings.factory import make_embeddings_service
 from src.services.langfuse.factory import make_langfuse_tracer
@@ -72,6 +73,9 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     # The SDK sends traces from its own thread, so nothing on a request's path waits on Langfuse (README.md).
     langfuse_tracer = make_langfuse_tracer()
     app.state.langfuse_tracer = langfuse_tracer
+    # Once, with its graph compiled, where the course's builds it on every request, and with the tracer /ask and /stream
+    # are traced with (README.md).
+    app.state.agentic_rag = make_agentic_rag_service(opensearch_client, embeddings_service, ollama_client, langfuse_tracer)
 
     logger.info("API ready")
     yield
@@ -102,6 +106,9 @@ app.include_router(ask_router, prefix="/api/v1")  # RAG question answering with 
 app.include_router(stream_router, prefix="/api/v1")  # Streaming RAG responses
 app.include_router(models.router, prefix="/api/v1")  # The models that can write an Answer
 app.include_router(conversations.router, prefix="/api/v1")  # The Conversations PostgreSQL holds
+app.include_router(agentic_ask.router, prefix="/api/v1")  # The agent's Answers
+app.include_router(agentic_ask.stream_router, prefix="/api/v1")  # The agent's Answers, streamed
+app.include_router(feedback.router, prefix="/api/v1")  # Scores of the agent's Answers
 
 
 if __name__ == "__main__":

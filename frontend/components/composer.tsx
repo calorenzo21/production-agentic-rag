@@ -26,7 +26,8 @@ export function Composer({
   questionRef: Ref<HTMLTextAreaElement>;
   /** Whether an Answer is being written, during which Stop takes Send's place, so that no other question is sent. */
   writing: boolean;
-  onAsk: (question: Question) => void;
+  /** Called with the question, and whether the agent answers it. */
+  onAsk: (question: Question, withAgent: boolean) => void;
   onStop: () => void;
 }) {
   const { choice, choose } = useModels();
@@ -40,12 +41,15 @@ export function Composer({
     event.preventDefault();
     // Without Send, Enter in the Categories still submits the form, as its only text field.
     if (writing || !canSend) return;
-    onAsk({
-      query: query.trim(),
-      // When the API lists no model, it still answers with its default, or tells why it cannot.
-      model: choice.status === "ready" ? choice.chosen : undefined,
-      ...questionFields(settings),
-    });
+    onAsk(
+      {
+        query: query.trim(),
+        // When the API lists no model, it still answers with its default, or tells why it cannot.
+        model: choice.status === "ready" ? choice.chosen : undefined,
+        ...questionFields(settings),
+      },
+      settings.withAgent,
+    );
     onQueryChange("");
   }
 

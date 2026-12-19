@@ -4,53 +4,36 @@ import logging
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
 from typing import Any
 from uuid import UUID
 
-from src.schemas.api.ask import AskRequest, AskResponse
-from src.services.langfuse.client import LangfuseTracer
-from src.services.ollama.client import ChatReply
+from langfuse import LangfuseGeneration, LangfuseSpan
+from pydantic import BaseModel
+from src.schemas.api.ask import AgenticAskResponse, AskRequest, AskResponse
+from src.services.langfuse.client import LangfuseTracer, RequestTrace
+from src.services.ollama.client import ChatReply, StructuredReply
 
 logger = logging.getLogger(__name__)
 
 
 def _settings(request: AskRequest) -> dict[str, Any]:
-    """The settings a question asks for its Answer with, which the cache's key holds with the question."""
-    return {
+    """
+    The settings a question asks for its Answer with, which the cache's key holds with the question, but those it leaves
+    as None, such as the Categories for every Category, which the SDK would drop from the trace's metadata with a warning.
+    """
+    settings = {
         "model": request.model,
         "top_k": request.top_k,
         "use_hybrid": request.use_hybrid,
         "categories": request.categories,
     }
+    return {name: value for name, value in settings.items() if value is not None}
 
 
-# Not in the course, whose trace keeps the metadata it began with (README.md).
-@dataclass
-class RequestTrace:
-    """
-    A request's trace in Langfuse, with the metadata sent to it so far. Each update sends the metadata whole, so that the
-    trace holds it all whether Langfuse merges the metadata an update sends with the trace's or replaces it.
-    """
-
-    trace: Any
-    metadata: dict[str, Any]
-
-    @property
-    def trace_id(self) -> str:
-        """The trace's id, by which the Langfuse client creates spans, generations and events within it."""
-        return str(self.trace.trace_id)
-
-    def update(self, *, output: Any = None, **metadata: Any) -> None:
-        """
-        Update the trace with its output, when given, and its metadata with these fields added. A failure is logged,
-        where the course's fails silently.
-        """
-        self.metadata = {**self.metadata, **metadata}
-        try:
-            self.trace.update(output=output, metadata=self.metadata)
-        except Exception as e:
-            logger.error(f"Error updating Langfuse trace: {e}")
+def _usage(prompt_eval_count: int | None, eval_count: int | None) -> dict[str, int] | None:
+    """A generation's usage: the tokens the model read and wrote, those Ollama reported, or None when it reported neither."""
+    counts = {"input": prompt_eval_count, "output": eval_count}
+    return {kind: count for kind, count in counts.items() if count is not None} or None
 
 
 class RAGTracer:
@@ -60,16 +43,23 @@ class RAGTracer:
         self.tracer = tracer
 
     # Unlike the course's, whose every trace belongs to one hard-coded user and its session, the trace's session is the
-    # question's Conversation, so that Langfuse groups a Conversation's questions, and it has no user. Its metadata
-    # begins with the settings asked for. A question that fails ends its trace as an error, which the course's leaves
-    # without an output. And it flushes nothing, where the course's flushes, blocking, at the end of every request: the
-    # SDK sends from its own thread (README.md).
+    # question's Conversation, so that Langfuse groups a Conversation's questions, and it has no user. Its metadata holds
+    # the settings asked for. Every span of the question carries both. A question that fails ends its trace as an error,
+    # which the course's leaves without an output. And it flushes nothing, where the course's flushes, blocking, at the
+    # end of every request: the SDK sends from its own thread (README.md). The agent's questions are traced alike, under
+    # the course's agent's name (README.md).
     @contextmanager
-    def trace_request(self, request: AskRequest, conversation_id: UUID) -> Iterator[RequestTrace | None]:
-        """Main request trace context manager."""
-        settings = _settings(request)
-        with self.tracer.trace_rag_request(query=request.query, session_id=str(conversation_id), metadata=settings) as sdk_trace:
-            trace = RequestTrace(sdk_trace, settings) if sdk_trace else None
+    def trace_request(
+        self, request: AskRequest, conversation_id: UUID, *, name: str = "rag_request"
+    ) -> Iterator[RequestTrace | None]:
+        """
+        Main request trace context manager, rag_request for /ask and /stream, and agentic_rag_request for the agent. Its
+        trace ends with end_request, or end_agentic_request, or end_request_with_error, which it calls itself when a
+        failure leaves it.
+        """
+        with self.tracer.trace_rag_request(
+            query=request.query, session_id=str(conversation_id), metadata=_settings(request), name=name
+        ) as trace:
             try:
                 yield trace
             except Exception as e:
@@ -78,7 +68,7 @@ class RAGTracer:
 
     # Not in the course, which answers each question on its own (README.md).
     @contextmanager
-    def trace_history(self, trace: Any, conversation_id: UUID | None) -> Iterator[Any]:
+    def trace_history(self, trace: RequestTrace | None, conversation_id: UUID | None) -> Iterator[LangfuseSpan | None]:
         """
         Reading of the Conversation's history with timing. A question that starts its Conversation reads none, so it has
         no span.
@@ -94,7 +84,7 @@ class RAGTracer:
             if span:
                 span.end()
 
-    def end_history(self, span: Any, history: list[dict[str, str]]) -> None:
+    def end_history(self, span: LangfuseSpan | None, history: list[dict[str, str]]) -> None:
         """End history span with how many earlier Answers it holds, each a question then its Answer."""
         if not span:
             return
@@ -103,7 +93,9 @@ class RAGTracer:
 
     # Not in the course, which answers each question on its own (README.md).
     @contextmanager
-    def trace_rewrite(self, trace: Any, model: str, messages: list[dict[str, str]]) -> Iterator[Any]:
+    def trace_rewrite(
+        self, trace: RequestTrace | None, model: str, messages: list[dict[str, str]]
+    ) -> Iterator[LangfuseGeneration | None]:
         """Rewrite of a follow-up into a standalone question, as a generation, with timing."""
         generation = self.tracer.create_generation(trace=trace, name="query_rewrite", model=model, input_data=messages)
         try:
@@ -115,7 +107,7 @@ class RAGTracer:
     # Unlike the course's, which records every embedding as a success, a failed one is recorded as failed, with its
     # error, at the warning level, as the question goes on with a Search by words alone (README.md).
     @contextmanager
-    def trace_embedding(self, trace: Any, query: str) -> Iterator[Any]:
+    def trace_embedding(self, trace: RequestTrace | None, query: str) -> Iterator[LangfuseSpan | None]:
         """Query embedding operation with timing."""
         start_time = time.time()
         span = self.tracer.create_span(
@@ -134,13 +126,13 @@ class RAGTracer:
                 self.tracer.update_span(span=span, output={"embedding_duration_ms": round(duration * 1000, 2), **output})
                 span.end()
 
-    # Unlike the course's, it adds the search_mode the Search runs with to the trace's metadata before it runs, so that a
-    # question whose Search fails, or that fails after it, keeps it (README.md).
+    # Unlike the course's, it adds the search_mode the Search runs with to the metadata of the trace's root span before it
+    # runs, so that a question whose Search fails, or that fails after it, keeps it (README.md).
     @contextmanager
-    def trace_search(self, trace: RequestTrace | None, query: str, top_k: int, search_mode: str) -> Iterator[Any]:
+    def trace_search(self, trace: RequestTrace | None, query: str, top_k: int, search_mode: str) -> Iterator[LangfuseSpan | None]:
         """Search operation with timing."""
         if trace:
-            trace.update(search_mode=search_mode)
+            self.tracer.update_span(span=trace.root, metadata={"search_mode": search_mode})
         span = self.tracer.create_span(trace=trace, name="search_retrieval", input_data={"query": query, "top_k": top_k})
         try:
             yield span
@@ -148,7 +140,7 @@ class RAGTracer:
             if span:
                 span.end()
 
-    def end_search(self, span: Any, chunks: list[dict[str, Any]], arxiv_ids: list[str], total_hits: int) -> None:
+    def end_search(self, span: LangfuseSpan | None, chunks: list[dict[str, Any]], arxiv_ids: list[str], total_hits: int) -> None:
         """End search span with essential results."""
         if not span:
             return
@@ -169,7 +161,9 @@ class RAGTracer:
     # Unlike the course's, whose span times a second build of the prompt, made only to trace it, it wraps the building of
     # the chat's messages that the generation sends (README.md).
     @contextmanager
-    def trace_prompt_construction(self, trace: Any, chunks: list[dict[str, Any]]) -> Iterator[Any]:
+    def trace_prompt_construction(
+        self, trace: RequestTrace | None, chunks: list[dict[str, Any]]
+    ) -> Iterator[LangfuseSpan | None]:
         """Prompt building with timing."""
         span = self.tracer.create_span(trace=trace, name="prompt_construction", input_data={"chunk_count": len(chunks)})
         try:
@@ -178,7 +172,7 @@ class RAGTracer:
             if span:
                 span.end()
 
-    def end_prompt(self, span: Any, messages: list[dict[str, str]]) -> None:
+    def end_prompt(self, span: LangfuseSpan | None, messages: list[dict[str, str]]) -> None:
         """End prompt span with final prompt: the chat's messages, as one text."""
         if not span:
             return
@@ -193,11 +187,18 @@ class RAGTracer:
             },
         )
 
-    # Unlike the course's, a generation rather than a span, with the chat's messages as its input (README.md).
+    # Unlike the course's, a generation rather than a span, with the chat's messages as its input, as are the agent's
+    # judgements and Rephrased questions, which the course's agent means to trace as spans, through methods its tracing
+    # client does not have (README.md).
     @contextmanager
-    def trace_generation(self, trace: Any, model: str, messages: list[dict[str, str]]) -> Iterator[Any]:
-        """LLM generation with timing."""
-        generation = self.tracer.create_generation(trace=trace, name="llm_generation", model=model, input_data=messages)
+    def trace_generation(
+        self, trace: RequestTrace | None, model: str, messages: list[dict[str, str]], *, name: str = "llm_generation"
+    ) -> Iterator[LangfuseGeneration | None]:
+        """
+        LLM generation with timing: the Answer's, llm_generation, or another of that name, such as one of the agent's
+        judgements.
+        """
+        generation = self.tracer.create_generation(trace=trace, name=name, model=model, input_data=messages)
         try:
             yield generation
         finally:
@@ -206,20 +207,32 @@ class RAGTracer:
 
     # Unlike the course's, with the tokens the model read and wrote, which the course never records, though its README
     # offers dashboards of costs and LLM usage (README.md).
-    def end_generation(self, generation: Any, reply: ChatReply) -> None:
-        """End generation with the text the model wrote, and the tokens it read and wrote as its usage."""
+    def end_generation(self, generation: LangfuseGeneration | None, reply: ChatReply) -> None:
+        """
+        End generation with the text the model wrote, and the tokens it read and wrote as its usage, those Ollama
+        reported.
+        """
+        if not generation:
+            return
+
+        self.tracer.update_span(span=generation, output=reply.text, usage=_usage(reply.prompt_eval_count, reply.eval_count))
+
+    # Not in the course, whose agent records neither what its model wrote for a judgement nor the tokens (README.md).
+    def end_structured_generation(self, generation: LangfuseGeneration | None, reply: StructuredReply[BaseModel]) -> None:
+        """
+        End generation with the structured output the model wrote, such as the scope judgement's score and reason, and the
+        tokens it read and wrote as its usage, those Ollama reported.
+        """
         if not generation:
             return
 
         self.tracer.update_span(
-            span=generation,
-            output=reply.text,
-            usage={"input": reply.prompt_eval_count, "output": reply.eval_count, "unit": "TOKENS"},
+            span=generation, output=reply.output.model_dump(), usage=_usage(reply.prompt_eval_count, reply.eval_count)
         )
 
     # Not in the course, which saves no Answer (README.md).
     @contextmanager
-    def trace_save(self, trace: Any, conversation_id: UUID) -> Iterator[Any]:
+    def trace_save(self, trace: RequestTrace | None, conversation_id: UUID) -> Iterator[LangfuseSpan | None]:
         """Saving of the Answer in its Conversation with timing."""
         span = self.tracer.create_span(trace=trace, name="answer_save", input_data={"conversation_id": str(conversation_id)})
         try:
@@ -228,31 +241,50 @@ class RAGTracer:
             if span:
                 span.end()
 
-    # Unlike the course's, it adds to the metadata the Answer's search_mode, a hit's included, and whether the Answer came
-    # from the cache, so that a hit can be told apart (README.md).
+    # Unlike the course's, it adds to the metadata of the trace's root span the Answer's search_mode, a hit's included,
+    # and whether the Answer came from the cache, so that a hit can be told apart (README.md).
     def end_request(self, trace: RequestTrace | None, response: AskResponse, total_duration: float, *, cache_hit: bool) -> None:
-        """End main request trace."""
+        """End main request trace: its root span, once its output and metadata are set."""
+        self._end_with_answer(
+            trace, response.answer, total_duration, metadata={"search_mode": response.search_mode, "cache_hit": cache_hit}
+        )
+
+    # Unlike the course's agent's, whose output holds its steps as strings, which its spans hold here, it ends as /ask's,
+    # with the Answer, a refusal included (README.md).
+    def end_agentic_request(self, trace: RequestTrace | None, response: AgenticAskResponse, total_duration: float) -> None:
+        """
+        End the agent's trace with its Answer. Its root span's metadata already holds the search_mode of the Search that
+        ran, which each Search adds before it runs, and none for an Out-of-scope question, which runs none.
+        """
+        self._end_with_answer(trace, response.answer, total_duration, metadata=None)
+
+    def _end_with_answer(
+        self, trace: RequestTrace | None, answer: str, total_duration: float, metadata: dict[str, Any] | None
+    ) -> None:
+        """End main request trace with the Answer as its output: its root span, once its output and metadata are set."""
         if not trace:
             return
 
-        trace.update(
+        self.tracer.update_span(
+            span=trace.root,
             output={
-                "answer": response.answer,
+                "answer": answer,
                 "total_duration_seconds": round(total_duration, 3),
-                "response_length": len(response.answer),
+                "response_length": len(answer),
             },
-            search_mode=response.search_mode,
-            cache_hit=cache_hit,
+            metadata=metadata,
         )
+        trace.root.end()
 
     # Not in the course, whose failed questions leave their traces without an output (README.md).
     def end_request_with_error(self, trace: RequestTrace | None, message: str) -> None:
         """
         End main request trace as failed: with the message as its output, and an event at the error level that holds it,
-        as Langfuse gives a trace no level of its own, only its observations.
+        then its root span.
         """
         if not trace:
             return
 
-        trace.update(output={"error": message})
+        self.tracer.update_span(span=trace.root, output={"error": message})
         self.tracer.create_event(trace=trace, name="request_error", level="ERROR", status_message=message)
+        trace.root.end()

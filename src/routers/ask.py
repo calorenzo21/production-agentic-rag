@@ -1,5 +1,4 @@
 import asyncio
-import json
 import logging
 import time
 from collections.abc import AsyncGenerator
@@ -7,14 +6,15 @@ from contextlib import ExitStack
 from typing import Any
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter
 from fastapi.responses import StreamingResponse
 from src.db.interfaces.base import BaseDatabase
 from src.dependencies import CacheDep, DatabaseDep, EmbeddingsDep, LangfuseDep, OllamaDep, OpenSearchDep, SettingsDep
-from src.exceptions import CacheUnavailable, ConversationNotFound, OllamaException, OllamaModelNotFound, OpenSearchException
-from src.models.conversation import Answer
-from src.repositories.conversation import ConversationRepository
+from src.exceptions import CacheUnavailable
+from src.routers.events import RESEARCHER_DISCONNECTED, event, event_stream
+from src.routers.failures import http_exception_for
 from src.schemas.api.ask import AskRequest, AskResponse, Source
+from src.services.answering import embed_for_search, find_chunks, read_history, save_answer
 from src.services.cache.client import CacheClient, CachedResponse
 from src.services.embeddings.jina_client import JinaEmbeddingsClient
 from src.services.langfuse.tracer import RAGTracer
@@ -32,8 +32,6 @@ stream_router = APIRouter(tags=["stream"])
 NO_CHUNK_ANSWER = "I couldn't find any relevant information in the papers to answer your question."
 # What the error event of a stream that fails once open says, whatever the failure, as does its trace.
 ANSWER_FAILED = "Failed to complete the answer"
-# What the trace of a stream the researcher leaves before its Answer is saved says.
-RESEARCHER_DISCONNECTED = "The researcher disconnected before the Answer was done"
 
 
 async def _prepare_chunks_and_sources(
@@ -49,92 +47,26 @@ async def _prepare_chunks_and_sources(
     the question as written (README.md). The embedding and the Search are traced as the course's are, in the question's
     trace.
     """
-    # Generate query embedding for hybrid search if enabled
-    query_embedding = None
-    search_mode = "bm25"
 
-    if request.use_hybrid:
-        try:
-            with rag_tracer.trace_embedding(trace, search_query):
-                query_embedding = await embeddings_service.embed_query(search_query)
-            search_mode = "hybrid"
-            logger.info("Generated query embedding for hybrid search")
-        except Exception as e:
-            logger.warning(f"Failed to generate embeddings, falling back to BM25: {e}")
-            query_embedding = None
-            search_mode = "bm25"
+    async def embed(query: str) -> list[float]:
+        with rag_tracer.trace_embedding(trace, query):
+            return await embeddings_service.embed_query(query)
+
+    query_embedding, search_mode = await embed_for_search(embed, search_query, request.use_hybrid)
 
     # Retrieve top-k chunks
     logger.info(f"Retrieving top {request.top_k} chunks for query: '{search_query}'")
 
     # Search with tracing, and the search_mode it runs with in the trace's metadata (README.md).
     with rag_tracer.trace_search(trace, search_query, request.top_k, search_mode) as search_span:
-        # Unlike the course's, in a worker thread, so that while the Search waits for OpenSearch, the worker's other
-        # requests do not wait with it (README.md). Like the course's, it returns every Chunk that matches, several of a
-        # Paper too.
-        search_results = await asyncio.to_thread(
-            opensearch_client.search_unified,
-            query=search_query,
-            query_embedding=query_embedding,
-            size=request.top_k,
-            from_=0,
-            categories=request.categories,
-            use_hybrid=request.use_hybrid and query_embedding is not None,
-            min_score=0.0,
+        found = await find_chunks(
+            opensearch_client, search_query, query_embedding, top_k=request.top_k, categories=request.categories
         )
 
-        # Extract chunks with minimal data for LLM
-        chunks = []
-        arxiv_ids = []
-        # Each Paper once, from its first Chunk, which is its best, as the hits are ranked. The course's sources come from
-        # a set, so in random order (README.md).
-        sources: dict[str, Source] = {}
-
-        for hit in search_results.get("hits", []):
-            arxiv_id = hit.get("arxiv_id", "")
-
-            # Build minimal chunk for LLM (only content + arxiv_id)
-            chunk_data = {
-                "arxiv_id": arxiv_id,
-                "chunk_text": hit.get("chunk_text", hit.get("abstract", "")),
-            }
-            chunks.append(chunk_data)
-
-            # The Paper, with the title and the PDF link its Chunk holds: the PDF of the Version held. The course's builds
-            # a link from the arXiv ID, which leads to arXiv's latest Version (README.md).
-            if arxiv_id:
-                arxiv_ids.append(arxiv_id)
-                sources.setdefault(arxiv_id, Source(arxiv_id=arxiv_id, title=hit["title"], pdf_url=hit["pdf_url"]))
-
         # End search span with essential metadata
-        rag_tracer.end_search(search_span, chunks, arxiv_ids, search_results.get("total", 0))
+        rag_tracer.end_search(search_span, found.chunks, found.arxiv_ids, found.total)
 
-    return chunks, list(sources.values()), search_mode
-
-
-async def _history(database: BaseDatabase, conversation_id: UUID | None, count: int) -> list[dict[str, str]]:
-    """
-    The Conversation's latest Answers, at most count, each as its question, as written, then its text, as user and
-    assistant messages, in the order they were saved. No messages for a question that starts a Conversation.
-
-    Raises:
-        ConversationNotFound: PostgreSQL holds no Conversation of that id
-    """
-    if conversation_id is None:
-        return []
-
-    def read() -> list[dict[str, str]]:
-        with database.get_session() as session:
-            latest = ConversationRepository(session).latest_answers(conversation_id, count)
-            return [
-                message
-                for answer in latest
-                for message in ({"role": "user", "content": answer.question}, {"role": "assistant", "content": answer.text})
-            ]
-
-    # In a worker thread, as the Search is, so that while it waits for PostgreSQL, the worker's other requests do not wait
-    # with it (README.md).
-    return await asyncio.to_thread(read)
+    return found.chunks, found.sources, search_mode
 
 
 async def _search_query(
@@ -163,42 +95,6 @@ async def _search_query(
     return rewrite.text or request.query
 
 
-async def _save_answer(
-    database: BaseDatabase,
-    request: AskRequest,
-    conversation_id: UUID,
-    *,
-    text: str,
-    sources: list[Source],
-    search_mode: str,
-    search_query: str,
-) -> None:
-    """
-    Save the Answer to the question, with what it was written with, in the Conversation the question continues, or, when
-    it gave none, in a new one of that id, which is saved with it.
-    """
-    answer = Answer(
-        question=request.query,
-        search_query=search_query,
-        text=text,
-        sources=[source.model_dump() for source in sources],
-        model=request.model,
-        top_k=request.top_k,
-        use_hybrid=request.use_hybrid,
-        categories=request.categories,
-        search_mode=search_mode,
-    )
-    starts_conversation = request.conversation_id is None
-
-    def save() -> None:
-        with database.get_session() as session:
-            ConversationRepository(session).save_answer(answer, conversation_id, starts_conversation=starts_conversation)
-
-    # In a worker thread, as the Search is, so that while it waits for PostgreSQL, the worker's other requests do not wait
-    # with it (README.md).
-    await asyncio.to_thread(save)
-
-
 async def _read_cache(cache_client: CacheClient, request: AskRequest) -> tuple[CachedResponse | None, bool]:
     """
     The cached response to the question, or None on a miss, and whether its Answer may be written to the cache. Unlike
@@ -223,7 +119,7 @@ async def _answer_from_cache(
     standalone question, the settings asked for and the cached search_mode, so that nothing tells it from a written
     Answer. The course's returns the cached response, which here holds no conversation_id (README.md).
     """
-    await _save_answer(
+    await save_answer(
         database,
         request,
         conversation_id,
@@ -297,7 +193,7 @@ async def ask_question(
             # earlier questions and Answers the Answer is written with, read before the Search, so that a Conversation that
             # does not exist costs none (README.md).
             with rag_tracer.trace_history(trace, request.conversation_id) as history_span:
-                history = await _history(database, request.conversation_id, settings.ollama_history_answers)
+                history = await read_history(database, request.conversation_id, settings.ollama_history_answers)
                 rag_tracer.end_history(history_span, history)
             # A follow-up is searched by the standalone question its model rewrites it into, with that history (README.md).
             search_query = await _search_query(ollama_client, request, history, rag_tracer, trace)
@@ -329,7 +225,7 @@ async def ask_question(
             # Once complete, the no-Chunk Answer too, as it is what the researcher sees. A failure before leaves the
             # Conversation as it was, and a failed first question leaves none (README.md).
             with rag_tracer.trace_save(trace, conversation_id):
-                await _save_answer(
+                await save_answer(
                     database,
                     request,
                     conversation_id,
@@ -357,21 +253,8 @@ async def ask_question(
             logger.info(f"Successfully generated answer for query: '{request.query}'")
             return response
 
-        except ConversationNotFound as e:
-            raise HTTPException(status_code=404, detail="Conversation not found") from e
-        except OpenSearchException as e:
-            logger.error(f"Search error in ask endpoint: {e}")
-            raise HTTPException(status_code=503, detail="Search service is currently unavailable") from e
-        except OllamaModelNotFound as e:
-            logger.warning(f"Ollama does not have the model asked for: {e}")
-            raise HTTPException(status_code=422, detail=f"Ollama does not have the model {e.model!r}") from e
-        except OllamaException as e:
-            logger.error(f"Generation error in ask endpoint: {e}")
-            raise HTTPException(status_code=503, detail="LLM service is currently unavailable") from e
         except Exception as e:
-            # With its traceback, as the caller no longer gets the exception's text.
-            logger.exception("Error in ask endpoint")
-            raise HTTPException(status_code=500, detail="Failed to process question") from e
+            raise http_exception_for(e, "ask") from e
 
 
 @stream_router.post("/stream")
@@ -413,12 +296,12 @@ async def ask_question_stream(
                 # Marked as a hit, with its Answer, once saved, as /ask's, where the course's leaves the trace without an
                 # output (README.md).
                 rag_tracer.end_request(trace, response, time.time() - start_time, cache_hit=True)
-                return _event_stream(_events_of(response))
+                return event_stream(_events_of(response))
 
             # As /ask's, the question belongs to a Conversation, whose earlier questions and Answers the Answer is written
             # with, read before the Search, so that a Conversation that does not exist costs none (README.md).
             with rag_tracer.trace_history(trace, request.conversation_id) as history_span:
-                history = await _history(database, request.conversation_id, settings.ollama_history_answers)
+                history = await read_history(database, request.conversation_id, settings.ollama_history_answers)
                 rag_tracer.end_history(history_span, history)
             # As /ask's, a follow-up is searched by the standalone question its model rewrites it into (README.md).
             search_query = await _search_query(ollama_client, request, history, rag_tracer, trace)
@@ -433,7 +316,7 @@ async def ask_question_stream(
                 text = NO_CHUNK_ANSWER
                 # Saved too, as it is what the researcher sees, before its one event, which is the final one (README.md).
                 with rag_tracer.trace_save(trace, conversation_id):
-                    await _save_answer(
+                    await save_answer(
                         database,
                         request,
                         conversation_id,
@@ -453,7 +336,7 @@ async def ask_question_stream(
                     conversation_id=conversation_id,
                 )
                 rag_tracer.end_request(trace, response, time.time() - start_time, cache_hit=False)
-                return _event_stream(
+                return event_stream(
                     _one_event(
                         {
                             "answer": text,
@@ -483,21 +366,8 @@ async def ask_question_stream(
                 first_piece = await anext(reply_stream, None)
                 generation_ends = generating.pop_all()
 
-        except ConversationNotFound as e:
-            raise HTTPException(status_code=404, detail="Conversation not found") from e
-        except OpenSearchException as e:
-            logger.error(f"Search error in stream endpoint: {e}")
-            raise HTTPException(status_code=503, detail="Search service is currently unavailable") from e
-        except OllamaModelNotFound as e:
-            logger.warning(f"Ollama does not have the model asked for: {e}")
-            raise HTTPException(status_code=422, detail=f"Ollama does not have the model {e.model!r}") from e
-        except OllamaException as e:
-            logger.error(f"Generation error in stream endpoint: {e}")
-            raise HTTPException(status_code=503, detail="LLM service is currently unavailable") from e
         except Exception as e:
-            # With its traceback, as the caller no longer gets the exception's text.
-            logger.exception("Error in stream endpoint")
-            raise HTTPException(status_code=500, detail="Failed to process question") from e
+            raise http_exception_for(e, "stream") from e
 
     async def generate_stream() -> AsyncGenerator[str, None]:
         try:
@@ -515,9 +385,9 @@ async def ask_question_stream(
 
                 # Stream the answer, from its first piece of text, which came before the stream opened
                 if first_piece is not None:
-                    yield _event({"chunk": first_piece})
+                    yield event({"chunk": first_piece})
                 async for piece in reply_stream:
-                    yield _event({"chunk": piece})
+                    yield event({"chunk": piece})
                 # With the streamed text, and the tokens the model read and wrote, which Ollama's last piece carries,
                 # where the course's records neither (README.md).
                 reply = reply_stream.reply
@@ -527,7 +397,7 @@ async def ask_question_stream(
             # Conversation. A failure before, or the researcher disconnecting before the Answer is complete, saves
             # nothing. A disconnection once the save has begun does not stop it, as it runs in a worker thread (README.md).
             with rag_tracer.trace_save(trace, conversation_id):
-                await _save_answer(
+                await save_answer(
                     database,
                     request,
                     conversation_id,
@@ -555,7 +425,7 @@ async def ask_question_stream(
         except Exception:
             logger.exception("Streaming error")
             rag_tracer.end_request_with_error(trace, ANSWER_FAILED)
-            yield _event({"error": ANSWER_FAILED})
+            yield event({"error": ANSWER_FAILED})
             return
         # The researcher disconnecting before the Answer is saved, which cancels the stream where it waits, or closes it
         # where it sends, ends the trace at the error level too, where the course's leaves it as it was (README.md).
@@ -571,19 +441,14 @@ async def ask_question_stream(
         # fails the stream. The course's caches whatever it streamed once its stream ends, though it ended before Ollama
         # said it was done (README.md).
         await _write_cache(cache_client, request, response, may_cache=may_cache)
-        yield _event({"answer": reply.text, "done": True})
+        yield event({"answer": reply.text, "done": True})
 
-    return _event_stream(generate_stream())
-
-
-def _event(data: dict[str, Any]) -> str:
-    """A server-sent event that holds the data as JSON."""
-    return f"data: {json.dumps(data)}\n\n"
+    return event_stream(generate_stream())
 
 
 def _first_event(*, sources: list[Source], chunks_used: int, search_mode: str, search_query: str, conversation_id: UUID) -> str:
     """The first event of a streamed Answer, written or from the cache, which comes before its text."""
-    return _event(
+    return event(
         {
             "sources": [source.model_dump() for source in sources],
             "chunks_used": chunks_used,
@@ -609,18 +474,10 @@ async def _events_of(response: AskResponse) -> AsyncGenerator[str, None]:
         search_query=response.search_query,
         conversation_id=response.conversation_id,
     )
-    yield _event({"chunk": response.answer})
-    yield _event({"answer": response.answer, "done": True})
+    yield event({"chunk": response.answer})
+    yield event({"answer": response.answer, "done": True})
 
 
 async def _one_event(data: dict[str, Any]) -> AsyncGenerator[str, None]:
     """A stream of one server-sent event, which holds the data as JSON."""
-    yield _event(data)
-
-
-def _event_stream(events: AsyncGenerator[str, None]) -> StreamingResponse:
-    """The response that streams the events."""
-    # Declared as a stream of server-sent events, where the course's declares text/plain (README.md).
-    return StreamingResponse(
-        events, media_type="text/event-stream", headers={"Cache-Control": "no-cache", "Connection": "keep-alive"}
-    )
+    yield event(data)

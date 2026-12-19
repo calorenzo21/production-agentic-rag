@@ -2,7 +2,7 @@ import uuid
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import JSON, Boolean, DateTime, ForeignKey, Integer, String, Text, func
+from sqlalchemy import JSON, Boolean, DateTime, ForeignKey, Integer, String, Text, false, func
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from src.models.base import Base
@@ -45,5 +45,10 @@ class Answer(Base):
     use_hybrid: Mapped[bool] = mapped_column(Boolean, nullable=False)
     # NULL without Categories, rather than JSON's null.
     categories: Mapped[list[str] | None] = mapped_column(JSON(none_as_null=True), nullable=True)
-    search_mode: Mapped[str] = mapped_column(String, nullable=False)
+    # NULL for the agent's refusal of an Out-of-scope question, written without a Search.
+    search_mode: Mapped[str | None] = mapped_column(String, nullable=True)
     saved_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    # Whether the agent wrote it, through /ask-agentic, and if so the steps it took, as /ask-agentic returned them. False,
+    # and NULL, for the Answers saved before the agent, as none of them was its.
+    agentic: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=false())
+    reasoning_steps: Mapped[list[dict[str, Any]] | None] = mapped_column(JSON(none_as_null=True), nullable=True)

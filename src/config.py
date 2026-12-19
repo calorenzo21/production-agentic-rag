@@ -130,9 +130,9 @@ class LangfuseSettings(DefaultSettings):
     enabled: bool = True
     flush_at: int = 15  # Number of events before flushing
     flush_interval: float = 1.0  # Seconds between flushes
-    # The course never passes these two to the SDK (README.md).
-    max_retries: int = 3
+    # The course never passes it to the SDK (README.md).
     timeout: int = 30
+    # The course's max_retries is left out, as the SDK does not take it and retries on its own (README.md).
     debug: bool = False
 
 

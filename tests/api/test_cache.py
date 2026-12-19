@@ -83,6 +83,8 @@ async def test_an_answer_from_the_cache_is_saved_in_a_new_conversation_with_the_
         "use_hybrid": True,
         "categories": ["cs.AI"],
         "search_mode": "hybrid",
+        "agentic": False,
+        "reasoning_steps": None,
         "saved_at": answer_from_the_cache["saved_at"],
     }
     # The follow-up was rewritten, then answered, with the Answer from the cache.
@@ -272,6 +274,8 @@ async def test_once_the_final_event_of_an_answer_from_the_cache_has_arrived_its_
         "use_hybrid": True,
         "categories": ["cs.AI"],
         "search_mode": "hybrid",
+        "agentic": False,
+        "reasoning_steps": None,
         "saved_at": answer_from_the_cache["saved_at"],
     }
     assert len(ollama.chat_requests) == 1

@@ -6,9 +6,15 @@ from dataclasses import dataclass
 from typing import Any
 
 import httpx
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 from src.config import Settings
-from src.exceptions import OllamaConnectionError, OllamaException, OllamaModelNotFound, OllamaTimeoutError
+from src.exceptions import (
+    OllamaConnectionError,
+    OllamaException,
+    OllamaModelNotFound,
+    OllamaOutputUnusable,
+    OllamaTimeoutError,
+)
 from src.schemas.ollama import StandaloneQuestion
 from src.services.ollama.prompts import RAGPromptBuilder
 
@@ -32,6 +38,21 @@ class ChatReply:
     def of(cls, response: dict[str, Any], text: str) -> "ChatReply":
         """The reply that Ollama's response to a chat request holds, with the text the client read from it."""
         return cls(text=text, prompt_eval_count=response.get("prompt_eval_count"), eval_count=response.get("eval_count"))
+
+
+# Not in the course, whose agent's structured outputs come back without the tokens the model read and wrote, which no
+# trace records (README.md).
+@dataclass(frozen=True)
+class StructuredReply[Output: BaseModel]:
+    """
+    A structured output a model wrote in reply to a chat's messages, such as one of the agent's judgements, with how many
+    tokens it read and wrote, as Ollama counts them: prompt_eval_count and eval_count, each None when Ollama does not
+    report it.
+    """
+
+    output: Output
+    prompt_eval_count: int | None
+    eval_count: int | None
 
 
 # Not in the course, whose streaming client yields Ollama's chunks, from which its caller reads the text alone, so that no
@@ -191,6 +212,33 @@ class OllamaClient:
             elif response.status_code == 404:
                 return []
             else:
+                raise OllamaException(f"Failed to show model {model!r}: {response.status_code}")
+
+        except httpx.ConnectError as e:
+            raise OllamaConnectionError(f"Cannot connect to Ollama service: {e}") from e
+        except httpx.TimeoutException as e:
+            raise OllamaTimeoutError(f"Ollama service timeout: {e}") from e
+        except OllamaException:
+            raise
+        except Exception as e:
+            raise OllamaException(f"Error showing model {model!r}: {e}") from e
+
+    async def check_model(self, model: str) -> None:
+        """
+        Check that Ollama has the model, through /api/show, without asking it for anything, so that a question can be
+        refused before any of its steps runs, as /stream-agentic's is before its stream opens. Not in the course, whose
+        agent does not stream (README.md).
+
+        Raises:
+            OllamaModelNotFound: Ollama does not have the model
+            OllamaException: Ollama does not answer, or fails
+        """
+        try:
+            response = await self.client.post(f"{self.base_url}/api/show", json={"model": model})
+
+            if response.status_code == 404:
+                raise OllamaModelNotFound(model)
+            if response.status_code != 200:
                 raise OllamaException(f"Failed to show model {model!r}: {response.status_code}")
 
         except httpx.ConnectError as e:
@@ -374,6 +422,44 @@ class OllamaClient:
             logger.warning("The rewrite of a follow-up holds no standalone question")
             return ChatReply.of(response, "")
         return ChatReply.of(response, rewrite.question.strip())
+
+    async def write_structured_output[Output: BaseModel](
+        self, messages: list[dict[str, str]], model: str, output_type: type[Output], *, temperature: float
+    ) -> StructuredReply[Output]:
+        """
+        Have a model write a structured output, such as the agent's judgements and its Rephrased question, through /api/chat
+        with the output's JSON schema as Ollama's format, as the standalone question is written. The course's agent asks its
+        Ollama client for a LangChain model, with get_langchain_model, which the client never defines (README.md).
+
+        Args:
+            messages: The chat's messages that ask for the output
+            model: Model to use: the question's own
+            output_type: The structured output's model, whose JSON schema the model is held to
+            temperature: The temperature to write at
+
+        Returns:
+            The structured output, with the tokens the model read and wrote
+
+        Raises:
+            OllamaModelNotFound: Ollama does not have the model
+            OllamaOutputUnusable: The model wrote JSON that does not match the output's schema, as when Ollama stops it
+                before its JSON is closed
+            OllamaException: Ollama does not answer, or fails
+        """
+        # In at most 512 tokens, far more than a judgement's few sentences of reasoning need, as Ollama holds the model to
+        # the schema until its JSON is closed, which a model may never do: an output cut off there does not match its
+        # schema, and fails the question within seconds rather than after OLLAMA_TIMEOUT.
+        response = await self.chat(
+            model=model,
+            messages=messages,
+            format=output_type.model_json_schema(),
+            options={"temperature": temperature, "num_ctx": self.num_ctx, "num_predict": 512},
+        )
+        try:
+            output = output_type.model_validate_json(response.get("message", {}).get("content", ""))
+        except ValidationError as e:
+            raise OllamaOutputUnusable(f"The model's {output_type.__name__} does not match its schema: {e}") from e
+        return StructuredReply(output, response.get("prompt_eval_count"), response.get("eval_count"))
 
     async def generate_rag_answer(self, messages: list[dict[str, str]], model: str = "llama3.2") -> ChatReply:
         """

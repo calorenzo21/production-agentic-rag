@@ -1,6 +1,6 @@
 """
-A researcher's side of /stream, for the API tests of a question answered through it: the events it sends, and a
-researcher who does something mid-stream, such as disconnecting, which the test client cannot do.
+A researcher's side of /stream and /stream-agentic, for the API tests of a question answered through either: the events
+it sends, and a researcher who does something mid-stream, such as disconnecting, which the test client cannot do.
 """
 
 import asyncio
@@ -60,10 +60,11 @@ def events_in(body: bytes) -> list[dict[str, Any]]:
     return [json.loads(event.removeprefix("data: ")) for event in sent]
 
 
-async def leaving_after_the_first_piece(api: ASGIApp, question: dict[str, Any]) -> list[dict[str, Any]]:
+async def leaving_after_the_first_piece(api: ASGIApp, question: dict[str, Any], path: str = STREAM) -> list[dict[str, Any]]:
     """
-    Ask the question through /stream as a researcher who disconnects once the first piece of text has been sent, and
-    return the events sent until then. Ollama stalls after its first piece, so that the stream is still open.
+    Ask the question through /stream, or the path given, such as /stream-agentic's, as a researcher who disconnects once
+    the first piece of text has been sent, and return the events sent until then. Ollama stalls after its first piece, so
+    that the stream is still open.
     """
     received = researcher_asking(question)
     sent: list[dict[str, Any]] = []
@@ -75,7 +76,7 @@ async def leaving_after_the_first_piece(api: ASGIApp, question: dict[str, Any]) 
             if any("chunk" in event for event in sent):
                 first_piece_sent.set()
 
-    asking = asyncio.ensure_future(api(post_scope(STREAM), received.get, send))
+    asking = asyncio.ensure_future(api(post_scope(path), received.get, send))
     # Well within the test, as an Ollama that kept generating would stall it.
     async with asyncio.timeout(5):
         await first_piece_sent.wait()

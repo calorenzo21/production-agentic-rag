@@ -37,8 +37,20 @@ A part of a Paper's Content that a Search can match on its own, held in the Inde
 _Avoid_: Passage, segment, fragment
 
 **Answer**:
-A reply the curator writes to a researcher's question from the Chunks that best match it.
+A reply the curator writes to a researcher's question, from the Chunks that best match it, or saying that it found nothing relevant or that the question is out of its scope.
 _Avoid_: Response, completion, generation
+
+**Standalone question**:
+A follow-up rewritten, with its Conversation's earlier questions and Answers, into a question that can be understood on its own.
+_Avoid_: Condensed question, search query
+
+**Rephrased question**:
+A question the curator rewrites to search again when the Chunks it found do not suit the question.
+_Avoid_: Rewritten query, query rewrite
+
+**Out-of-scope question**:
+A question outside the research the curator collects Papers on, which it declines without a Search.
+_Avoid_: Off-topic question, guardrail rejection
 
 **Source**:
 A Paper from whose Chunks an Answer was written, whether or not the Answer cites it.

@@ -37,6 +37,15 @@ async def test_the_api_keeps_its_ollama_client_open_while_it_runs_and_closes_it_
     assert ollama.closed
 
 
+async def test_the_api_keeps_its_langfuse_client_open_while_it_runs_and_closes_it_when_it_stops(
+    database: BaseDatabase, opensearch: OpenSearch, tracing: FakeLangfuse
+) -> None:
+    async with LifespanManager(app):
+        assert not tracing.closed
+
+    assert tracing.closed
+
+
 def connections(redis: Redis) -> set[str]:
     """The ids of the connections Redis holds open."""
     return {connection["id"] for connection in redis.client_list()}
