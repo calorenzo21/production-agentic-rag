@@ -224,6 +224,16 @@ def test_a_real_question_gets_an_answer_from_native_ollama_with_ollama_model_and
     assert model in {loaded_model["name"] for loaded_model in loaded}
 
 
+def test_the_real_questions_answer_is_saved_with_how_many_chunks_it_used_and_its_search_mode(real_answer: dict) -> None:
+    # Its Conversation's first Answer, as the follow-up's checks add another.
+    saved, *_ = httpx.get(f"{CONVERSATIONS}/{real_answer['conversation_id']}", timeout=10).json()["answers"]
+
+    # With how many Chunks it used, which the migration added to the real PostgreSQL, so that a reopened Conversation shows
+    # them in the interface, as it shows its Search mode.
+    assert real_answer["chunks_used"] > 0, real_answer
+    assert (saved["chunks_used"], saved["search_mode"]) == (real_answer["chunks_used"], real_answer["search_mode"])
+
+
 def stream(question: dict[str, str]) -> list[dict]:
     """
     Ask the API a question through /stream, as long as it waits for Ollama, OLLAMA_TIMEOUT by default, and return its

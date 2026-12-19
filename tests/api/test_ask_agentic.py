@@ -248,6 +248,8 @@ async def test_an_out_of_scope_question_is_refused_without_a_search_and_saved_wi
             "use_hybrid": True,
             "categories": None,
             "search_mode": None,
+            # Written from no Chunk, as no Search ran.
+            "chunks_used": 0,
             "saved_at": None,
             "agentic": True,
             "reasoning_steps": steps,

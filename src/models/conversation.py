@@ -47,6 +47,9 @@ class Answer(Base):
     categories: Mapped[list[str] | None] = mapped_column(JSON(none_as_null=True), nullable=True)
     # NULL for the agent's refusal of an Out-of-scope question, written without a Search.
     search_mode: Mapped[str | None] = mapped_column(String, nullable=True)
+    # How many Chunks it was written from, 0 when none was, as for a refusal. NULL for the Answers saved before it was
+    # recorded, as none of them recorded it.
+    chunks_used: Mapped[int | None] = mapped_column(Integer, nullable=True)
     saved_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     # Whether the agent wrote it, through /ask-agentic, and if so the steps it took, as /ask-agentic returned them. False,
     # and NULL, for the Answers saved before the agent, as none of them was its.

@@ -1,21 +1,26 @@
 """
 The Conversations PostgreSQL holds, listed, opened and deleted through the API, against a real PostgreSQL and OpenSearch,
 both disposable, with Jina AI and Ollama faked at their HTTP edges. Each Conversation is started and continued through
-/ask, as a researcher's questions start and continue it.
+/ask, as a researcher's questions start and continue it, unless the test asks through another endpoint.
 """
 
 import uuid
 from typing import Any
 
 import pytest
-from httpx import AsyncClient
+from httpx import AsyncClient, Response
+from sqlalchemy import text
 from src.db.interfaces.base import BaseDatabase
 
+from tests.api.streaming import events
+from tests.api.test_ask_agentic import IN_SCOPE, SUITABLE
 from tests.fake_ollama import FakeOllama
 from tests.papers import hold_and_index, paper
 
 ASK = "/api/v1/ask"
 STREAM = "/api/v1/stream"
+ASK_AGENTIC = "/api/v1/ask-agentic"
+STREAM_AGENTIC = "/api/v1/stream-agentic"
 CONVERSATIONS = "/api/v1/conversations"
 # A question asked by words alone, so that the Chunks it matches come back in the order of their BM25 scores.
 BY_WORDS_ALONE = {"use_hybrid": False}
@@ -125,6 +130,7 @@ async def test_opening_a_conversation_returns_every_answer_in_order_with_everyth
             "use_hybrid": False,
             "categories": ["cs.AI"],
             "search_mode": "bm25",
+            "chunks_used": 1,
             "saved_at": first["saved_at"],
             # Written without the agent, so without its steps.
             "agentic": False,
@@ -140,6 +146,7 @@ async def test_opening_a_conversation_returns_every_answer_in_order_with_everyth
             "use_hybrid": True,
             "categories": None,
             "search_mode": "hybrid",
+            "chunks_used": 1,
             "saved_at": follow_up["saved_at"],
             "agentic": False,
             "reasoning_steps": None,
@@ -203,3 +210,94 @@ async def test_deleting_a_conversation_removes_it_with_its_answers_so_that_openi
     # The other Conversation stays, alone.
     listed = (await client.get(CONVERSATIONS)).json()
     assert ([conversation["id"] for conversation in listed["conversations"]], listed["total"]) == ([kept], 1)
+
+
+async def hold_two_papers_on_attention(database: BaseDatabase) -> None:
+    """Two Papers without Content, so each has one Chunk, its title and abstract, both of which a Search for attention finds."""
+    await hold_and_index(
+        database,
+        paper("2411.00001", title="Attention in transformers"),
+        paper("2411.00002", title="Attention in speech recognition"),
+    )
+
+
+def first_event_or_response(response: Response) -> dict[str, Any]:
+    """The response's JSON, or the first event of a stream to carry the Sources, which /stream-agentic sends after its steps."""
+    if response.headers["content-type"].startswith("text/event-stream"):
+        return next(sent for sent in events(response) if "sources" in sent)
+    carried: dict[str, Any] = response.json()
+    return carried
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "judgements"),
+    [
+        pytest.param(ASK, (), id="ask"),
+        pytest.param(STREAM, (), id="stream"),
+        pytest.param(ASK_AGENTIC, (IN_SCOPE, SUITABLE), id="ask-agentic"),
+        pytest.param(STREAM_AGENTIC, (IN_SCOPE, SUITABLE), id="stream-agentic"),
+    ],
+)
+async def test_an_answer_saved_through_each_endpoint_holds_the_chunks_used_its_response_or_first_event_carried(
+    endpoint: str, judgements: tuple[dict[str, Any], ...], client: AsyncClient, database: BaseDatabase, ollama: FakeOllama
+) -> None:
+    await hold_two_papers_on_attention(database)
+    ollama.writes_next(*judgements)
+
+    response = await client.post(endpoint, json={"query": "attention", **BY_WORDS_ALONE})
+
+    assert response.status_code == 200, response.text
+    carried = first_event_or_response(response)
+    [saved] = await opened_answers(client, carried["conversation_id"])
+    # Both Papers' Chunks, fewer than the 3 the question asked for, so that the Answer holds how many it used, not top_k.
+    assert (carried["chunks_used"], saved["chunks_used"], saved["top_k"]) == (2, 2, 3)
+
+
+@pytest.mark.parametrize("endpoint", [pytest.param(ASK, id="ask"), pytest.param(STREAM, id="stream")])
+async def test_an_answer_from_the_cache_holds_the_chunks_used_its_cached_answer_holds(
+    endpoint: str, client: AsyncClient, database: BaseDatabase, ollama: FakeOllama
+) -> None:
+    await hold_two_papers_on_attention(database)
+    # By words and meaning, as an Answer whose Search fell back to words alone is not cached.
+    written = await client.post(ASK, json={"query": "attention"})
+    # Not found by the hit, which reads the cache without a Search.
+    await hold_and_index(database, paper("2411.00003", title="Attention in vision"))
+
+    response = await client.post(endpoint, json={"query": "attention"})
+
+    hit = first_event_or_response(response)
+    [saved] = await opened_answers(client, hit["conversation_id"])
+    assert (written.json()["chunks_used"], hit["chunks_used"], saved["chunks_used"]) == (2, 2, 2)
+    # The first question's generation was the only one, as the second question's Answer came from the cache.
+    assert len(ollama.chat_requests) == 1
+
+
+def save_as_before_chunks_used_was_saved(database: BaseDatabase, conversation_id: str, question: str) -> None:
+    """
+    Save an Answer, starting its Conversation, as the API saved one before migration 0006, which leaves its chunks_used
+    NULL, as the API can no longer save one so.
+    """
+    with database.get_session() as session:
+        session.execute(text("INSERT INTO conversations (id) VALUES (:id)"), {"id": conversation_id})
+        session.execute(
+            text(
+                """
+                INSERT INTO answers (conversation_id, question, search_query, text, sources, model, top_k, use_hybrid,
+                                     search_mode)
+                VALUES (:conversation_id, :question, :question, 'An Answer.', '[]', 'llama3.2:1b', 3, true, 'hybrid')
+                """
+            ),
+            {"conversation_id": conversation_id, "question": question},
+        )
+        session.commit()
+
+
+async def test_an_answer_saved_before_chunks_used_was_saved_returns_none_with_its_search_mode(
+    client: AsyncClient, database: BaseDatabase
+) -> None:
+    conversation_id = str(uuid.uuid4())
+    save_as_before_chunks_used_was_saved(database, conversation_id, "What is attention?")
+
+    [saved] = await opened_answers(client, conversation_id)
+
+    assert (saved["question"], saved["search_mode"], saved["chunks_used"]) == ("What is attention?", "hybrid", None)

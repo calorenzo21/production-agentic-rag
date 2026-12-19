@@ -49,6 +49,13 @@ class SavedAnswer(BaseModel):
             "for the agent's refusal of an Out-of-scope question"
         ),
     )
+    chunks_used: int | None = Field(
+        ...,
+        description=(
+            "How many Chunks it was written from, as its response or first event said, or null for an Answer saved before "
+            "it was recorded"
+        ),
+    )
     saved_at: datetime = Field(..., description="When it was saved")
     # Not in the course, which answers each question on its own (README.md).
     agentic: bool = Field(..., description="Whether the agent wrote it, through /ask-agentic")
