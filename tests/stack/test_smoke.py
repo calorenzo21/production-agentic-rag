@@ -285,12 +285,16 @@ def test_the_real_question_asked_again_gets_its_answer_word_for_word_from_the_ca
 
 def observations(**filters: str | bool) -> list[dict]:
     """
-    The observations Langfuse holds that match the filters, with their input, output, metadata, model and usage, read with
-    the project's keys through the v4 server's observations' endpoint, as it answers 404 to /api/public/traces, following
-    its cursor through every page, any of which may be empty while a cursor follows.
+    The observations Langfuse holds that match the filters, with their input, output, metadata, model, usage and their
+    trace's tags, read with the project's keys through the v4 server's observations' endpoint, as it answers 404 to
+    /api/public/traces, following its cursor through every page, any of which may be empty while a cursor follows.
     """
     keys = (ENV["LANGFUSE__PUBLIC_KEY"], ENV["LANGFUSE__SECRET_KEY"])
-    query: dict[str, str | bool | int] = {"fields": "core,basic,io,metadata,model,usage", "limit": 100, **filters}
+    query: dict[str, str | bool | int] = {
+        "fields": "core,basic,io,metadata,model,usage,trace_context",
+        "limit": 100,
+        **filters,
+    }
     found: list[dict] = []
     with httpx.Client(base_url=LANGFUSE_URL, auth=keys, timeout=10) as langfuse:
         while True:
@@ -307,6 +311,11 @@ def root_of(trace: list[dict]) -> dict:
     """The trace's root span, the one of its observations without a parent, which holds its session and its output."""
     [root] = [observation for observation in trace if observation["parentObservationId"] is None]
     return root
+
+
+def tags_of(trace: list[dict]) -> set[tuple[str, ...]]:
+    """The tags the observations of the trace carry, each observation's together, its root's included."""
+    return {tuple(observation["tags"]) for observation in trace}
 
 
 def traced_question(answer: dict) -> list[dict] | None:
@@ -352,6 +361,8 @@ def test_the_real_question_and_its_hit_are_traced_in_langfuse_each_in_its_conver
         True,
         real_answer["answer"],
     )
+    # Each tagged on every observation with the endpoint that answered it, so that /ask's traces can be told from /stream's.
+    assert (tags_of(written), tags_of(hit)) == ({("ask",)}, {("ask",)})
     # Langfuse read the tokens the native Ollama counted for the Answer, which the API sends as the SDK's usage details.
     [generation] = [observation for observation in written if observation["name"] == "llm_generation"]
     assert generation["usageDetails"]["input"] > 0, generation
@@ -404,6 +415,7 @@ def test_the_real_follow_up_and_hit_through_stream_are_traced_in_langfuse_each_i
         hit_root["metadata"]["cache_hit"],
         json.loads(hit_root["output"])["answer"],
     ) == (False, True, real_answer["answer"])
+    assert (tags_of(follow_up), tags_of(hit)) == ({("stream",)}, {("stream",)})
     # With the text streamed, and the tokens the native Ollama counted, which the last piece of its stream carries.
     [generation] = [observation for observation in follow_up if observation["name"] == "llm_generation"]
     assert generation["output"] == streamed_follow_up[-1]["answer"], generation
@@ -497,10 +509,11 @@ def test_the_agents_real_question_is_traced_in_langfuse_with_its_generations_und
     trace = traced_by_id(agents_answer["trace_id"], "guardrail_validation", "document_grading", "llm_generation")
 
     root = root_of(trace)
-    assert (root["name"], root["sessionId"], json.loads(root["output"])["answer"]) == (
+    assert (root["name"], root["sessionId"], json.loads(root["output"])["answer"], tags_of(trace)) == (
         "agentic_rag_request",
         agents_answer["conversation_id"],
         agents_answer["answer"],
+        {("ask-agentic",)},
     )
     # Langfuse read the tokens the native Ollama counted for the scope judgement, each judgement of the Chunks and the
     # Answer, which the API sends as the SDK's usage details.
@@ -603,10 +616,11 @@ def test_the_agents_real_streamed_question_is_traced_in_langfuse_under_the_trace
     trace = traced_by_id(first["trace_id"], "guardrail_validation", "answer_save")
 
     root = root_of(trace)
-    assert (root["name"], root["sessionId"], json.loads(root["output"])["answer"]) == (
+    assert (root["name"], root["sessionId"], json.loads(root["output"])["answer"], tags_of(trace)) == (
         "agentic_rag_request",
         first["conversation_id"],
         agents_stream[-1]["answer"],
+        {("stream-agentic",)},
     )
 
 

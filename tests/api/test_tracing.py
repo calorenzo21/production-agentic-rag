@@ -1110,3 +1110,100 @@ async def test_when_langfuse_does_not_answer_or_fails_each_stream_of_the_agent_k
     assert (not_found.status_code, not_found.json()) == (404, {"detail": "Conversation not found"})
     # Langfuse received nothing, and neither question waited for it, which the SDK gives up on after a second.
     assert (tracing.traces, both_answered_after < 1) == ([], True)
+
+
+def tags(trace: Trace) -> set[tuple[str, ...]]:
+    """The tags the spans of the trace carry, each span's together, its root's included."""
+    return {tuple(span.tags) for span in trace.spans}
+
+
+async def test_each_question_is_tagged_on_every_span_with_the_endpoint_that_answered_it_and_that_tag_alone(
+    started_api: StartedAPI, database: BaseDatabase, ollama: FakeOllama, tracing: FakeLangfuse
+) -> None:
+    question = {"query": "attention", **BY_WORDS_ALONE}
+
+    async with started_api() as client:
+        await hold_two_papers(database)
+        await response_to(client, ASK, question)
+        await response_to(client, STREAM, question)
+        ollama.writes_next(IN_SCOPE, SUITABLE)
+        await response_to(client, ASK_AGENTIC, question)
+        ollama.writes_next(IN_SCOPE, SUITABLE)
+        await response_to(client, STREAM_AGENTIC, question)
+
+    # Its path without /api/v1, on every span, as Langfuse copies nothing from a trace to its spans, those a stream starts
+    # once it is open included, so that /ask's traces can be told from /stream's, and /ask-agentic's from /stream-agentic's.
+    assert [(trace.name, tags(trace)) for trace in tracing.traces] == [
+        ("rag_request", {("ask",)}),
+        ("rag_request", {("stream",)}),
+        ("agentic_rag_request", {("ask-agentic",)}),
+        ("agentic_rag_request", {("stream-agentic",)}),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("written_through", "endpoint", "tag"),
+    [pytest.param(STREAM, ASK, "ask", id="ask"), pytest.param(ASK, STREAM, "stream", id="stream")],
+)
+async def test_a_hit_is_tagged_on_every_span_with_the_endpoint_that_answered_it_not_the_one_that_wrote_its_answer(
+    written_through: str, endpoint: str, tag: str, started_api: StartedAPI, database: BaseDatabase, tracing: FakeLangfuse
+) -> None:
+    async with started_api() as client:
+        await hold_and_index(database, paper("2411.00001", title="Attention in transformers"))
+        await response_to(client, written_through, {"query": "What is attention?"})
+        await response_to(client, endpoint, {"query": "What is attention?"})
+
+    _, hit = tracing.traces
+    assert (hit.root.metadata["cache_hit"], tags(hit)) == (True, {(tag,)})
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "tag"),
+    [
+        pytest.param(ASK, "ask", id="ask"),
+        pytest.param(STREAM, "stream", id="stream"),
+        pytest.param(ASK_AGENTIC, "ask-agentic", id="ask-agentic"),
+        pytest.param(STREAM_AGENTIC, "stream-agentic", id="stream-agentic"),
+    ],
+)
+async def test_a_failed_questions_trace_is_tagged_on_every_span_with_its_endpoint_one_whose_stream_never_opens_included(
+    endpoint: str, tag: str, started_api: StartedAPI, tracing: FakeLangfuse
+) -> None:
+    async with started_api() as client:
+        response = await client.post(endpoint, json={"query": "What is attention?", "conversation_id": str(uuid.uuid4())})
+
+    [trace] = tracing.traces
+    # Through /stream and /stream-agentic, it fails before the stream opens, so its trace ends before it.
+    assert (response.status_code, errors(trace), tags(trace)) == (404, [("ERROR", "404: Conversation not found")], {(tag,)})
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "tag", "judgements", "failed"),
+    [
+        pytest.param(STREAM, "stream", (), "Failed to complete the answer", id="stream"),
+        pytest.param(
+            STREAM_AGENTIC, "stream-agentic", (IN_SCOPE, SUITABLE), "LLM service is currently unavailable", id="stream-agentic"
+        ),
+    ],
+)
+async def test_a_stream_that_ends_with_an_error_event_is_tagged_on_every_span_with_its_endpoint(
+    endpoint: str,
+    tag: str,
+    judgements: tuple[dict[str, Any], ...],
+    failed: str,
+    started_api: StartedAPI,
+    database: BaseDatabase,
+    ollama: FakeOllama,
+    tracing: FakeLangfuse,
+) -> None:
+    ollama.writes_next(*judgements)
+    # Once the stream is open, after the Answer's first piece.
+    ollama.breaks_off(BreakOff.REPORTS_AN_ERROR)
+
+    async with started_api() as client:
+        await hold_two_papers(database)
+        response = await client.post(endpoint, json={"query": "attention", **BY_WORDS_ALONE})
+
+    [trace] = tracing.traces
+    # Its event at the error level included, recorded in the stream.
+    assert (events(response)[-1], errors(trace), tags(trace)) == ({"error": failed}, [("ERROR", failed)], {(tag,)})

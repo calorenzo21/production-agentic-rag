@@ -4,7 +4,7 @@ import logging
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 
 from langfuse import LangfuseGeneration, LangfuseSpan
@@ -14,6 +14,16 @@ from src.services.langfuse.client import LangfuseTracer, RequestTrace
 from src.services.ollama.client import ChatReply, StructuredReply
 
 logger = logging.getLogger(__name__)
+
+# The endpoint that answers a question, by its path without /api/v1, which tags the question's trace.
+Endpoint = Literal["ask", "stream", "ask-agentic", "stream-agentic"]
+# The name of the trace of a question each endpoint answers: the course's for /ask and /stream, and the course's agent's.
+_TRACE_NAMES: dict[Endpoint, str] = {
+    "ask": "rag_request",
+    "stream": "rag_request",
+    "ask-agentic": "agentic_rag_request",
+    "stream-agentic": "agentic_rag_request",
+}
 
 
 def _settings(request: AskRequest) -> dict[str, Any]:
@@ -47,18 +57,22 @@ class RAGTracer:
     # the settings asked for. Every span of the question carries both. A question that fails ends its trace as an error,
     # which the course's leaves without an output. And it flushes nothing, where the course's flushes, blocking, at the
     # end of every request: the SDK sends from its own thread (README.md). The agent's questions are traced alike, under
-    # the course's agent's name (README.md).
+    # the course's agent's name (README.md). The trace is tagged with the endpoint that answers the question, which the
+    # course's never is, so that /ask's traces can be told from /stream's, and /ask-agentic's from /stream-agentic's
+    # (README.md).
     @contextmanager
-    def trace_request(
-        self, request: AskRequest, conversation_id: UUID, *, name: str = "rag_request"
-    ) -> Iterator[RequestTrace | None]:
+    def trace_request(self, request: AskRequest, conversation_id: UUID, *, endpoint: Endpoint) -> Iterator[RequestTrace | None]:
         """
-        Main request trace context manager, rag_request for /ask and /stream, and agentic_rag_request for the agent. Its
-        trace ends with end_request, or end_agentic_request, or end_request_with_error, which it calls itself when a
-        failure leaves it.
+        Main request trace context manager, rag_request for /ask and /stream, and agentic_rag_request for the agent,
+        tagged with the endpoint that answers the question, which every span of it carries. Its trace ends with
+        end_request, or end_agentic_request, or end_request_with_error, which it calls itself when a failure leaves it.
         """
         with self.tracer.trace_rag_request(
-            query=request.query, session_id=str(conversation_id), metadata=_settings(request), name=name
+            query=request.query,
+            session_id=str(conversation_id),
+            metadata=_settings(request),
+            name=_TRACE_NAMES[endpoint],
+            tags=[endpoint],
         ) as trace:
             try:
                 yield trace
